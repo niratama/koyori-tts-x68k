@@ -81,7 +81,7 @@ C>koyori68k.x "konnichiwa, koyori pi^ko desu."
 
 ## ビルド方法（Windows / PowerShell）
 
-[elf2x68k](https://github.com/yunkya2/elf2x68k) ツールチェイン（`toolchains/m68k-xelf/` または隣接する `../kome-tts-retro/toolchains/m68k-xelf/`）を使用してビルドします。
+[elf2x68k](https://github.com/yunkya2/elf2x68k) ツールチェインを `toolchains/m68k-xelf/` に配置してビルドします。
 
 ```powershell
 .\build_x68k.ps1
