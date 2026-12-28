@@ -46,9 +46,10 @@ static uint16_t z_tok_pos, z_tok_len;
 static const uint8_t *z_in_ptr;
 static uint8_t  z_ch, z_next_vowel, z_last_vowel, z_level;
 
-static uint8_t  z_context[2 * WINDOW + 1], z_cursor;
+static uint8_t  z_context[2 * WINDOW + 1];
+static uint16_t z_cursor;
 static uint16_t z_seed, z_phase;
-static int16_t  z_pitch_q4, z_ring[256];
+static int16_t  z_pitch_q4, z_ring[512];
 static const uint8_t *z_previous;
 
 /* Output / streaming state */
@@ -532,116 +533,173 @@ static inline uint8_t z_scaled(uint8_t gain, uint8_t weight) {
 #endif
 }
 
-/* Build scaled impulse buf[0..n-1] = u*ga + v*gb (single-mul fast path when u==v or ga==0 or gb==0) */
+/* Build scaled impulse buf[0..n-1] = u*ga + v*gb in tight 68000 ASM */
 static __attribute__((noinline)) void z_build_buf(const int8_t *u, const int8_t *v, uint8_t ga, uint8_t gb,
                                                   int n, int is_noise, int16_t *buf) {
-    int i;
-    if (u == v) {
-        int16_t g = (int16_t)ga + (int16_t)gb;
+#ifdef __m68k__
+    int16_t cnt = (int16_t)(n - 1);
+    if (u == v || gb == 0 || ga == 0) {
+        const int8_t *src = (ga == 0 && u != v) ? v : u;
+        int16_t g = (u == v) ? (int16_t)((int16_t)ga + (int16_t)gb) : (int16_t)((gb == 0) ? ga : gb);
         if (is_noise) {
-            for (i = 0; i < n; i++) buf[i] = (int16_t)(((int16_t)u[i] * g + 4) >> 3);
+            __asm__ __volatile__ (
+                "1:\n\t"
+                "move.b  (%0)+,%%d0\n\t"
+                "ext.w   %%d0\n\t"
+                "muls.w  %3,%%d0\n\t"
+                "addq.w  #4,%%d0\n\t"
+                "asr.w   #3,%%d0\n\t"
+                "move.w  %%d0,(%1)+\n\t"
+                "dbra    %2,1b\n\t"
+                : "+a"(src), "+a"(buf), "+d"(cnt)
+                : "d"(g)
+                : "d0", "cc", "memory"
+            );
         } else {
-            for (i = 0; i < n; i++) buf[i] = (int16_t)((int16_t)u[i] * g);
-        }
-    } else if (gb == 0) {
-        int16_t g = (int16_t)ga;
-        if (is_noise) {
-            for (i = 0; i < n; i++) buf[i] = (int16_t)(((int16_t)u[i] * g + 4) >> 3);
-        } else {
-            for (i = 0; i < n; i++) buf[i] = (int16_t)((int16_t)u[i] * g);
-        }
-    } else if (ga == 0) {
-        int16_t g = (int16_t)gb;
-        if (is_noise) {
-            for (i = 0; i < n; i++) buf[i] = (int16_t)(((int16_t)v[i] * g + 4) >> 3);
-        } else {
-            for (i = 0; i < n; i++) buf[i] = (int16_t)((int16_t)v[i] * g);
+            __asm__ __volatile__ (
+                "1:\n\t"
+                "move.b  (%0)+,%%d0\n\t"
+                "ext.w   %%d0\n\t"
+                "muls.w  %3,%%d0\n\t"
+                "move.w  %%d0,(%1)+\n\t"
+                "dbra    %2,1b\n\t"
+                : "+a"(src), "+a"(buf), "+d"(cnt)
+                : "d"(g)
+                : "d0", "cc", "memory"
+            );
         }
     } else {
         int16_t g0 = (int16_t)ga, g1 = (int16_t)gb;
         if (is_noise) {
-            for (i = 0; i < n; i++) buf[i] = (int16_t)(((int16_t)u[i] * g0 + (int16_t)v[i] * g1 + 4) >> 3);
+            __asm__ __volatile__ (
+                "1:\n\t"
+                "move.b  (%0)+,%%d0\n\t"
+                "ext.w   %%d0\n\t"
+                "muls.w  %4,%%d0\n\t"
+                "move.b  (%1)+,%%d1\n\t"
+                "ext.w   %%d1\n\t"
+                "muls.w  %5,%%d1\n\t"
+                "add.w   %%d1,%%d0\n\t"
+                "addq.w  #4,%%d0\n\t"
+                "asr.w   #3,%%d0\n\t"
+                "move.w  %%d0,(%2)+\n\t"
+                "dbra    %3,1b\n\t"
+                : "+a"(u), "+a"(v), "+a"(buf), "+d"(cnt)
+                : "d"(g0), "d"(g1)
+                : "d0", "d1", "cc", "memory"
+            );
         } else {
-            for (i = 0; i < n; i++) buf[i] = (int16_t)((int16_t)u[i] * g0 + (int16_t)v[i] * g1);
+            __asm__ __volatile__ (
+                "1:\n\t"
+                "move.b  (%0)+,%%d0\n\t"
+                "ext.w   %%d0\n\t"
+                "muls.w  %4,%%d0\n\t"
+                "move.b  (%1)+,%%d1\n\t"
+                "ext.w   %%d1\n\t"
+                "muls.w  %5,%%d1\n\t"
+                "add.w   %%d1,%%d0\n\t"
+                "move.w  %%d0,(%2)+\n\t"
+                "dbra    %3,1b\n\t"
+                : "+a"(u), "+a"(v), "+a"(buf), "+d"(cnt)
+                : "d"(g0), "d"(g1)
+                : "d0", "d1", "cc", "memory"
+            );
         }
     }
-}
-
-/* Stamp symmetric shift==0 impulse buf[0..n-1] (optionally negated) into z_ring */
-static __attribute__((noinline)) void z_add_sym0(const int16_t *buf, int n, uint8_t negate) {
-    uint8_t right = (uint8_t)(z_cursor + VR + 1);
-    uint8_t left = (uint8_t)(right - 1);
+#else
     int i;
-#ifdef __m68k__
-    if (left >= (uint8_t)(n - 1) && (uint16_t)right + (uint16_t)n <= 256U) {
-        int16_t *pl = z_ring + left + 1; /* pre-decrement -(a2) hits left, left-1, ... */
-        int16_t *pr = z_ring + right;
-        const int16_t *pb = buf;
-        int16_t cnt = (int16_t)(n - 2); /* n-1 iterations for pairs (i=1..n-1), plus right gets buf[0] & buf[n-1] */
-        if (!negate) {
-            __asm__ __volatile__ (
-                "move.w  (%0)+,%%d0\n\t"
-                "add.w   %%d0,(%2)\n\t"
-                "bvc.s   1f\n\t"
-                "bmi.s   2f\n\t"
-                "move.w  #-32768,(%2)\n\t"
-                "bra.s   1f\n\t"
-                "2: move.w #32767,(%2)\n\t"
-                "1: addq.l #2,%2\n\t"
-                "3:\n\t"
-                "move.w  (%0)+,%%d0\n\t"
-                "add.w   %%d0,-(%1)\n\t"
-                "bvc.s   4f\n\t"
-                "bmi.s   5f\n\t"
-                "move.w  #-32768,(%1)\n\t"
-                "bra.s   4f\n\t"
-                "5: move.w #32767,(%1)\n\t"
-                "4:\n\t"
-                "add.w   %%d0,(%2)\n\t"
-                "bvc.s   6f\n\t"
-                "bmi.s   7f\n\t"
-                "move.w  #-32768,(%2)\n\t"
-                "bra.s   6f\n\t"
-                "7: move.w #32767,(%2)\n\t"
-                "6: addq.l #2,%2\n\t"
-                "dbra    %3,3b\n\t"
-                : "+a"(pb), "+a"(pl), "+a"(pr), "+d"(cnt)
-                : : "d0", "cc", "memory"
-            );
-        } else {
-            __asm__ __volatile__ (
-                "move.w  (%0)+,%%d0\n\t"
-                "sub.w   %%d0,(%2)\n\t"
-                "bvc.s   1f\n\t"
-                "bmi.s   2f\n\t"
-                "move.w  #-32768,(%2)\n\t"
-                "bra.s   1f\n\t"
-                "2: move.w #32767,(%2)\n\t"
-                "1: addq.l #2,%2\n\t"
-                "3:\n\t"
-                "move.w  (%0)+,%%d0\n\t"
-                "sub.w   %%d0,-(%1)\n\t"
-                "bvc.s   4f\n\t"
-                "bmi.s   5f\n\t"
-                "move.w  #-32768,(%1)\n\t"
-                "bra.s   4f\n\t"
-                "5: move.w #32767,(%1)\n\t"
-                "4:\n\t"
-                "sub.w   %%d0,(%2)\n\t"
-                "bvc.s   6f\n\t"
-                "bmi.s   7f\n\t"
-                "move.w  #-32768,(%2)\n\t"
-                "bra.s   6f\n\t"
-                "7: move.w #32767,(%2)\n\t"
-                "6: addq.l #2,%2\n\t"
-                "dbra    %3,3b\n\t"
-                : "+a"(pb), "+a"(pl), "+a"(pr), "+d"(cnt)
-                : : "d0", "cc", "memory"
-            );
-        }
-        return;
+    if (u == v) {
+        int16_t g = (int16_t)ga + (int16_t)gb;
+        if (is_noise) for (i = 0; i < n; i++) buf[i] = (int16_t)(((int16_t)u[i] * g + 4) >> 3);
+        else          for (i = 0; i < n; i++) buf[i] = (int16_t)((int16_t)u[i] * g);
+    } else if (gb == 0) {
+        int16_t g = (int16_t)ga;
+        if (is_noise) for (i = 0; i < n; i++) buf[i] = (int16_t)(((int16_t)u[i] * g + 4) >> 3);
+        else          for (i = 0; i < n; i++) buf[i] = (int16_t)((int16_t)u[i] * g);
+    } else if (ga == 0) {
+        int16_t g = (int16_t)gb;
+        if (is_noise) for (i = 0; i < n; i++) buf[i] = (int16_t)(((int16_t)v[i] * g + 4) >> 3);
+        else          for (i = 0; i < n; i++) buf[i] = (int16_t)((int16_t)v[i] * g);
+    } else {
+        int16_t g0 = (int16_t)ga, g1 = (int16_t)gb;
+        if (is_noise) for (i = 0; i < n; i++) buf[i] = (int16_t)(((int16_t)u[i] * g0 + (int16_t)v[i] * g1 + 4) >> 3);
+        else          for (i = 0; i < n; i++) buf[i] = (int16_t)((int16_t)u[i] * g0 + (int16_t)v[i] * g1);
     }
 #endif
+}
+
+/* Stamp symmetric shift==0 impulse buf[0..n-1] into linearized z_ring[512] (NEVER wraps!) */
+static __attribute__((noinline)) void z_add_sym0(const int16_t *buf, int n, uint8_t negate) {
+    uint16_t right = (uint16_t)(z_cursor + VR + 1);
+    uint16_t left = (uint16_t)(right - 1);
+#ifdef __m68k__
+    int16_t *pl = z_ring + left + 1; /* pre-decrement -(a2) hits left, left-1, ... */
+    int16_t *pr = z_ring + right;
+    const int16_t *pb = buf;
+    int16_t cnt = (int16_t)(n - 2);
+    if (!negate) {
+        __asm__ __volatile__ (
+            "move.w  (%0)+,%%d0\n\t"
+            "add.w   %%d0,(%2)\n\t"
+            "bvc.s   1f\n\t"
+            "bmi.s   2f\n\t"
+            "move.w  #-32768,(%2)\n\t"
+            "bra.s   1f\n\t"
+            "2: move.w #32767,(%2)\n\t"
+            "1: addq.l #2,%2\n\t"
+            "3:\n\t"
+            "move.w  (%0)+,%%d0\n\t"
+            "add.w   %%d0,-(%1)\n\t"
+            "bvc.s   4f\n\t"
+            "bmi.s   5f\n\t"
+            "move.w  #-32768,(%1)\n\t"
+            "bra.s   4f\n\t"
+            "5: move.w #32767,(%1)\n\t"
+            "4:\n\t"
+            "add.w   %%d0,(%2)\n\t"
+            "bvc.s   6f\n\t"
+            "bmi.s   7f\n\t"
+            "move.w  #-32768,(%2)\n\t"
+            "bra.s   6f\n\t"
+            "7: move.w #32767,(%2)\n\t"
+            "6: addq.l #2,%2\n\t"
+            "dbra    %3,3b\n\t"
+            : "+a"(pb), "+a"(pl), "+a"(pr), "+d"(cnt)
+            : : "d0", "cc", "memory"
+        );
+    } else {
+        __asm__ __volatile__ (
+            "move.w  (%0)+,%%d0\n\t"
+            "sub.w   %%d0,(%2)\n\t"
+            "bvc.s   1f\n\t"
+            "bmi.s   2f\n\t"
+            "move.w  #-32768,(%2)\n\t"
+            "bra.s   1f\n\t"
+            "2: move.w #32767,(%2)\n\t"
+            "1: addq.l #2,%2\n\t"
+            "3:\n\t"
+            "move.w  (%0)+,%%d0\n\t"
+            "sub.w   %%d0,-(%1)\n\t"
+            "bvc.s   4f\n\t"
+            "bmi.s   5f\n\t"
+            "move.w  #-32768,(%1)\n\t"
+            "bra.s   4f\n\t"
+            "5: move.w #32767,(%1)\n\t"
+            "4:\n\t"
+            "sub.w   %%d0,(%2)\n\t"
+            "bvc.s   6f\n\t"
+            "bmi.s   7f\n\t"
+            "move.w  #-32768,(%2)\n\t"
+            "bra.s   6f\n\t"
+            "7: move.w #32767,(%2)\n\t"
+            "6: addq.l #2,%2\n\t"
+            "dbra    %3,3b\n\t"
+            : "+a"(pb), "+a"(pl), "+a"(pr), "+d"(cnt)
+            : : "d0", "cc", "memory"
+        );
+    }
+#else
+    int i;
     if (!negate) {
         z_ring[right] = z_sat_add(z_ring[right], buf[0]); right++;
         for (i = 1; i < n; ++i) {
@@ -657,9 +715,10 @@ static __attribute__((noinline)) void z_add_sym0(const int16_t *buf, int n, uint
             z_ring[right] = z_sat_add(z_ring[right], v); right++;
         }
     }
+#endif
 }
 
-/* Stamp periodic impulse with quarter-sample shift (0..4) using 68000 ASM (zero muls.w for shift!) */
+/* Stamp periodic impulse into linearized z_ring[512] (100% 68000 ASM, NEVER wraps!) */
 static __attribute__((noinline)) void z_stamp_periodic(const uint8_t *a, const uint8_t *b, uint8_t mix, uint8_t shift) {
     uint8_t ga = z_scaled(a[2], (uint8_t)(128 - mix));
     uint8_t gb = z_scaled(b[2], mix);
@@ -672,148 +731,145 @@ static __attribute__((noinline)) void z_stamp_periodic(const uint8_t *a, const u
         z_add_sym0(pbuf, VR + 1, 0);
         return;
     }
-    uint8_t right = (uint8_t)(z_cursor + VR + 1);
-    uint8_t left = (uint8_t)(right - 1);
+    uint16_t right = (uint16_t)(z_cursor + VR + 1);
+    uint16_t left = (uint16_t)(right - 1);
 #ifdef __m68k__
-    if (left >= (uint8_t)VR && (int)right + (VR + 1) <= 256) {
-        int16_t *pl = z_ring + left + 1;
-        int16_t *pr = z_ring + right;
-        const int16_t *pb = pbuf + 1;
-        int16_t last = pbuf[0];
-        int16_t cnt = (int16_t)(VR - 1);
-        if (shift == 1) {
-            __asm__ __volatile__ (
-                "1:\n\t"
-                "move.w  (%0)+,%%d1\n\t"      /* val */
-                "move.w  %3,%%d2\n\t"         /* last */
-                "sub.w   %%d1,%%d2\n\t"
-                "addq.w  #2,%%d2\n\t"
-                "asr.w   #2,%%d2\n\t"         /* d = q */
-                "move.w  %%d1,%%d0\n\t"
-                "add.w   %%d2,%%d0\n\t"       /* val + d */
-                "add.w   %%d0,-(%1)\n\t"
-                "bvc.s   2f\n\t"
-                "bmi.s   3f\n\t"
-                "move.w  #-32768,(%1)\n\t"
-                "bra.s   2f\n\t"
-                "3: move.w #32767,(%1)\n\t"
-                "2:\n\t"
-                "sub.w   %%d2,%3\n\t"         /* last - d */
-                "add.w   %3,(%2)\n\t"
-                "bvc.s   4f\n\t"
-                "bmi.s   5f\n\t"
-                "move.w  #-32768,(%2)\n\t"
-                "bra.s   4f\n\t"
-                "5: move.w #32767,(%2)\n\t"
-                "4: addq.l #2,%2\n\t"
-                "move.w  %%d1,%3\n\t"         /* last = val */
-                "dbra    %4,1b\n\t"
-                : "+a"(pb), "+a"(pl), "+a"(pr), "+d"(last), "+d"(cnt)
-                : : "d0", "d1", "d2", "cc", "memory"
-            );
-        } else if (shift == 2) {
-            __asm__ __volatile__ (
-                "1:\n\t"
-                "move.w  (%0)+,%%d1\n\t"
-                "move.w  %3,%%d2\n\t"
-                "sub.w   %%d1,%%d2\n\t"
-                "addq.w  #2,%%d2\n\t"
-                "asr.w   #2,%%d2\n\t"
-                "add.w   %%d2,%%d2\n\t"       /* d = 2*q */
-                "move.w  %%d1,%%d0\n\t"
-                "add.w   %%d2,%%d0\n\t"
-                "add.w   %%d0,-(%1)\n\t"
-                "bvc.s   2f\n\t"
-                "bmi.s   3f\n\t"
-                "move.w  #-32768,(%1)\n\t"
-                "bra.s   2f\n\t"
-                "3: move.w #32767,(%1)\n\t"
-                "2:\n\t"
-                "sub.w   %%d2,%3\n\t"
-                "add.w   %3,(%2)\n\t"
-                "bvc.s   4f\n\t"
-                "bmi.s   5f\n\t"
-                "move.w  #-32768,(%2)\n\t"
-                "bra.s   4f\n\t"
-                "5: move.w #32767,(%2)\n\t"
-                "4: addq.l #2,%2\n\t"
-                "move.w  %%d1,%3\n\t"
-                "dbra    %4,1b\n\t"
-                : "+a"(pb), "+a"(pl), "+a"(pr), "+d"(last), "+d"(cnt)
-                : : "d0", "d1", "d2", "cc", "memory"
-            );
-        } else if (shift == 3) {
-            __asm__ __volatile__ (
-                "1:\n\t"
-                "move.w  (%0)+,%%d1\n\t"
-                "move.w  %3,%%d2\n\t"
-                "sub.w   %%d1,%%d2\n\t"
-                "addq.w  #2,%%d2\n\t"
-                "asr.w   #2,%%d2\n\t"
-                "move.w  %%d2,%%d0\n\t"
-                "add.w   %%d2,%%d2\n\t"
-                "add.w   %%d0,%%d2\n\t"       /* d = 3*q */
-                "move.w  %%d1,%%d0\n\t"
-                "add.w   %%d2,%%d0\n\t"
-                "add.w   %%d0,-(%1)\n\t"
-                "bvc.s   2f\n\t"
-                "bmi.s   3f\n\t"
-                "move.w  #-32768,(%1)\n\t"
-                "bra.s   2f\n\t"
-                "3: move.w #32767,(%1)\n\t"
-                "2:\n\t"
-                "sub.w   %%d2,%3\n\t"
-                "add.w   %3,(%2)\n\t"
-                "bvc.s   4f\n\t"
-                "bmi.s   5f\n\t"
-                "move.w  #-32768,(%2)\n\t"
-                "bra.s   4f\n\t"
-                "5: move.w #32767,(%2)\n\t"
-                "4: addq.l #2,%2\n\t"
-                "move.w  %%d1,%3\n\t"
-                "dbra    %4,1b\n\t"
-                : "+a"(pb), "+a"(pl), "+a"(pr), "+d"(last), "+d"(cnt)
-                : : "d0", "d1", "d2", "cc", "memory"
-            );
-        } else { /* shift == 4 */
-            __asm__ __volatile__ (
-                "1:\n\t"
-                "move.w  (%0)+,%%d1\n\t"
-                "move.w  %3,%%d2\n\t"
-                "sub.w   %%d1,%%d2\n\t"
-                "addq.w  #2,%%d2\n\t"
-                "asr.w   #2,%%d2\n\t"
-                "asl.w   #2,%%d2\n\t"         /* d = 4*q */
-                "move.w  %%d1,%%d0\n\t"
-                "add.w   %%d2,%%d0\n\t"
-                "add.w   %%d0,-(%1)\n\t"
-                "bvc.s   2f\n\t"
-                "bmi.s   3f\n\t"
-                "move.w  #-32768,(%1)\n\t"
-                "bra.s   2f\n\t"
-                "3: move.w #32767,(%1)\n\t"
-                "2:\n\t"
-                "sub.w   %%d2,%3\n\t"
-                "add.w   %3,(%2)\n\t"
-                "bvc.s   4f\n\t"
-                "bmi.s   5f\n\t"
-                "move.w  #-32768,(%2)\n\t"
-                "bra.s   4f\n\t"
-                "5: move.w #32767,(%2)\n\t"
-                "4: addq.l #2,%2\n\t"
-                "move.w  %%d1,%3\n\t"
-                "dbra    %4,1b\n\t"
-                : "+a"(pb), "+a"(pl), "+a"(pr), "+d"(last), "+d"(cnt)
-                : : "d0", "d1", "d2", "cc", "memory"
-            );
-        }
-        int16_t tq = (int16_t)(last >> 2);
-        int16_t tail = (shift == 1) ? tq : (shift == 2) ? (int16_t)(tq + tq) : (shift == 3) ? (int16_t)(tq + tq + tq) : (int16_t)(tq << 2);
-        pl[-1] = z_sat_add(pl[-1], tail);
-        pr[0]  = z_sat_add(pr[0],  (int16_t)(last - tail));
-        return;
+    int16_t *pl = z_ring + left + 1;
+    int16_t *pr = z_ring + right;
+    const int16_t *pb = pbuf + 1;
+    int16_t last = pbuf[0];
+    int16_t cnt = (int16_t)(VR - 1);
+    if (shift == 1) {
+        __asm__ __volatile__ (
+            "1:\n\t"
+            "move.w  (%0)+,%%d1\n\t"
+            "move.w  %3,%%d2\n\t"
+            "sub.w   %%d1,%%d2\n\t"
+            "addq.w  #2,%%d2\n\t"
+            "asr.w   #2,%%d2\n\t"
+            "move.w  %%d1,%%d0\n\t"
+            "add.w   %%d2,%%d0\n\t"
+            "add.w   %%d0,-(%1)\n\t"
+            "bvc.s   2f\n\t"
+            "bmi.s   3f\n\t"
+            "move.w  #-32768,(%1)\n\t"
+            "bra.s   2f\n\t"
+            "3: move.w #32767,(%1)\n\t"
+            "2:\n\t"
+            "sub.w   %%d2,%3\n\t"
+            "add.w   %3,(%2)\n\t"
+            "bvc.s   4f\n\t"
+            "bmi.s   5f\n\t"
+            "move.w  #-32768,(%2)\n\t"
+            "bra.s   4f\n\t"
+            "5: move.w #32767,(%2)\n\t"
+            "4: addq.l #2,%2\n\t"
+            "move.w  %%d1,%3\n\t"
+            "dbra    %4,1b\n\t"
+            : "+a"(pb), "+a"(pl), "+a"(pr), "+d"(last), "+d"(cnt)
+            : : "d0", "d1", "d2", "cc", "memory"
+        );
+    } else if (shift == 2) {
+        __asm__ __volatile__ (
+            "1:\n\t"
+            "move.w  (%0)+,%%d1\n\t"
+            "move.w  %3,%%d2\n\t"
+            "sub.w   %%d1,%%d2\n\t"
+            "addq.w  #2,%%d2\n\t"
+            "asr.w   #2,%%d2\n\t"
+            "add.w   %%d2,%%d2\n\t"
+            "move.w  %%d1,%%d0\n\t"
+            "add.w   %%d2,%%d0\n\t"
+            "add.w   %%d0,-(%1)\n\t"
+            "bvc.s   2f\n\t"
+            "bmi.s   3f\n\t"
+            "move.w  #-32768,(%1)\n\t"
+            "bra.s   2f\n\t"
+            "3: move.w #32767,(%1)\n\t"
+            "2:\n\t"
+            "sub.w   %%d2,%3\n\t"
+            "add.w   %3,(%2)\n\t"
+            "bvc.s   4f\n\t"
+            "bmi.s   5f\n\t"
+            "move.w  #-32768,(%2)\n\t"
+            "bra.s   4f\n\t"
+            "5: move.w #32767,(%2)\n\t"
+            "4: addq.l #2,%2\n\t"
+            "move.w  %%d1,%3\n\t"
+            "dbra    %4,1b\n\t"
+            : "+a"(pb), "+a"(pl), "+a"(pr), "+d"(last), "+d"(cnt)
+            : : "d0", "d1", "d2", "cc", "memory"
+        );
+    } else if (shift == 3) {
+        __asm__ __volatile__ (
+            "1:\n\t"
+            "move.w  (%0)+,%%d1\n\t"
+            "move.w  %3,%%d2\n\t"
+            "sub.w   %%d1,%%d2\n\t"
+            "addq.w  #2,%%d2\n\t"
+            "asr.w   #2,%%d2\n\t"
+            "move.w  %%d2,%%d0\n\t"
+            "add.w   %%d2,%%d2\n\t"
+            "add.w   %%d0,%%d2\n\t"
+            "move.w  %%d1,%%d0\n\t"
+            "add.w   %%d2,%%d0\n\t"
+            "add.w   %%d0,-(%1)\n\t"
+            "bvc.s   2f\n\t"
+            "bmi.s   3f\n\t"
+            "move.w  #-32768,(%1)\n\t"
+            "bra.s   2f\n\t"
+            "3: move.w #32767,(%1)\n\t"
+            "2:\n\t"
+            "sub.w   %%d2,%3\n\t"
+            "add.w   %3,(%2)\n\t"
+            "bvc.s   4f\n\t"
+            "bmi.s   5f\n\t"
+            "move.w  #-32768,(%2)\n\t"
+            "bra.s   4f\n\t"
+            "5: move.w #32767,(%2)\n\t"
+            "4: addq.l #2,%2\n\t"
+            "move.w  %%d1,%3\n\t"
+            "dbra    %4,1b\n\t"
+            : "+a"(pb), "+a"(pl), "+a"(pr), "+d"(last), "+d"(cnt)
+            : : "d0", "d1", "d2", "cc", "memory"
+        );
+    } else {
+        __asm__ __volatile__ (
+            "1:\n\t"
+            "move.w  (%0)+,%%d1\n\t"
+            "move.w  %3,%%d2\n\t"
+            "sub.w   %%d1,%%d2\n\t"
+            "addq.w  #2,%%d2\n\t"
+            "asr.w   #2,%%d2\n\t"
+            "asl.w   #2,%%d2\n\t"
+            "move.w  %%d1,%%d0\n\t"
+            "add.w   %%d2,%%d0\n\t"
+            "add.w   %%d0,-(%1)\n\t"
+            "bvc.s   2f\n\t"
+            "bmi.s   3f\n\t"
+            "move.w  #-32768,(%1)\n\t"
+            "bra.s   2f\n\t"
+            "3: move.w #32767,(%1)\n\t"
+            "2:\n\t"
+            "sub.w   %%d2,%3\n\t"
+            "add.w   %3,(%2)\n\t"
+            "bvc.s   4f\n\t"
+            "bmi.s   5f\n\t"
+            "move.w  #-32768,(%2)\n\t"
+            "bra.s   4f\n\t"
+            "5: move.w #32767,(%2)\n\t"
+            "4: addq.l #2,%2\n\t"
+            "move.w  %%d1,%3\n\t"
+            "dbra    %4,1b\n\t"
+            : "+a"(pb), "+a"(pl), "+a"(pr), "+d"(last), "+d"(cnt)
+            : : "d0", "d1", "d2", "cc", "memory"
+        );
     }
-#endif
+    int16_t tq = (int16_t)(last >> 2);
+    int16_t tail = (shift == 1) ? tq : (shift == 2) ? (int16_t)(tq + tq) : (shift == 3) ? (int16_t)(tq + tq + tq) : (int16_t)(tq << 2);
+    pl[-1] = z_sat_add(pl[-1], tail);
+    pr[0]  = z_sat_add(pr[0],  (int16_t)(last - tail));
+#else
     int16_t last = pbuf[0];
     int i;
     for (i = 1; i <= VR; ++i) {
@@ -828,6 +884,7 @@ static __attribute__((noinline)) void z_stamp_periodic(const uint8_t *a, const u
     int16_t tail = (shift == 1) ? tq : (shift == 2) ? (int16_t)(tq + tq) : (shift == 3) ? (int16_t)(tq + tq + tq) : (int16_t)(tq << 2);
     z_ring[left]  = z_sat_add(z_ring[left],  tail);
     z_ring[right] = z_sat_add(z_ring[right], (int16_t)(last - tail));
+#endif
 }
 
 static __attribute__((noinline)) void z_sound(const uint8_t *a, const uint8_t *b, uint8_t mix) {
@@ -842,8 +899,8 @@ static __attribute__((noinline)) void z_sound(const uint8_t *a, const uint8_t *b
         z_build_buf(un, vn, ga_n, gb_n, UR + 1, 1, nbuf);
     }
 
-    int16_t sbuf[32];
-    uint8_t j, i, out_k = 0;
+    uint16_t c0 = z_cursor;
+    uint8_t j, i;
     for (j = 0; j < 32; j = (uint8_t)(j + Z_GAP)) {
         z_seed ^= (uint16_t)(z_seed << 7);
         z_seed ^= (uint16_t)(z_seed >> 9);
@@ -855,25 +912,22 @@ static __attribute__((noinline)) void z_sound(const uint8_t *a, const uint8_t *b
             z_phase = (uint16_t)(z_phase + pitch);
             if (z_phase >= 8192) {
                 z_phase = (uint16_t)(z_phase - 8192);
-                /* Fast 0..4 quotient without 32-bit __udivsi3 */
                 uint16_t rem = (uint16_t)((z_phase << 2) + (pitch >> 1));
                 uint8_t shift = 0;
                 while (rem >= pitch && shift < 4) { rem = (uint16_t)(rem - pitch); shift++; }
                 z_stamp_periodic(a, b, mix, shift);
             }
-            sbuf[out_k++] = z_ring[z_cursor];
-            z_ring[z_cursor++] = 0;
+            z_cursor++;
         }
     }
 
-    /* Batch ADPCM encode 32 samples (register-resident 68000 ASM fast path!) */
+    /* Zero-copy batch ADPCM encode directly from linearized z_ring[c0..c0+31]! */
+    const int16_t *sbuf = z_ring + c0;
     if (!z_skip_lead && !g_adpcm.nibble_hi && g_adpcm.out_bytes + 16 <= ADPCM_BUF_SIZE) {
         if (z_upsample_2x) {
             z_adpcm_enc_pairs_68k(sbuf, g_adpcm.buf + g_adpcm.out_bytes, 16, &g_adpcm.est, &g_adpcm.step_idx);
             g_adpcm.out_bytes += 16;
             z_samples += 32;
-            z_flush_dma_chunk();
-            return;
         } else if (!z_decim_phase) {
             int16_t dbuf[16];
             int k;
@@ -881,37 +935,46 @@ static __attribute__((noinline)) void z_sound(const uint8_t *a, const uint8_t *b
             z_adpcm_enc_pairs_68k(dbuf, g_adpcm.buf + g_adpcm.out_bytes, 8, &g_adpcm.est, &g_adpcm.step_idx);
             g_adpcm.out_bytes += 8;
             z_samples += 32;
-            z_flush_dma_chunk();
-            return;
-        }
-    }
-    for (out_k = 0; out_k < 32; out_k++) {
-        int16_t x = sbuf[out_k];
-        if (z_skip_lead) {
-            /* Only break out of leading silence on an even sample so nibble_hi stays 0 for ASM fast path! */
-            if (x > -16 && x < 16) continue;
-            if ((out_k & 1) != 0 && z_upsample_2x) {
-                /* Prepend 1 silent sample so remaining count in block is even -> nibble_hi == 0 */
-                z_adpcm_push(0);
-                z_samples++;
-            } else if (!z_upsample_2x) {
-                while ((32 - out_k) & 3) { z_adpcm_push(0); z_samples += 2; break; }
-            }
-            z_skip_lead = 0;
-        }
-        int16_t s = z_scale_q7_to_s12(x);
-        if (z_upsample_2x) {
-            z_adpcm_push(s);
         } else {
-            if (!z_decim_phase) { z_decim_prev = s; z_decim_phase = 1; }
-            else { z_adpcm_push((int16_t)((z_decim_prev + s) >> 1)); z_decim_phase = 0; }
+            goto slow_emit;
         }
-        z_samples++;
+    } else {
+    slow_emit:
+        {
+            uint8_t out_k;
+            for (out_k = 0; out_k < 32; out_k++) {
+                int16_t x = sbuf[out_k];
+                if (z_skip_lead) {
+                    if (x > -16 && x < 16) continue;
+                    if ((out_k & 1) != 0 && z_upsample_2x) {
+                        z_adpcm_push(0);
+                        z_samples++;
+                    } else if (!z_upsample_2x) {
+                        while ((32 - out_k) & 3) { z_adpcm_push(0); z_samples += 2; break; }
+                    }
+                    z_skip_lead = 0;
+                }
+                int16_t s = z_scale_q7_to_s12(x);
+                if (z_upsample_2x) {
+                    z_adpcm_push(s);
+                } else {
+                    if (!z_decim_phase) { z_decim_prev = s; z_decim_phase = 1; }
+                    else { z_adpcm_push((int16_t)((z_decim_prev + s) >> 1)); z_decim_phase = 0; }
+                }
+                z_samples++;
+            }
+            if (!z_skip_lead && g_adpcm.nibble_hi) {
+                z_adpcm_push(0);
+                z_decim_phase = 0;
+            }
+        }
     }
-    /* Ensure byte-alignment after leading-silence exit so all subsequent blocks hit ASM fast path */
-    if (!z_skip_lead && g_adpcm.nibble_hi) {
-        z_adpcm_push(0);
-        z_decim_phase = 0;
+
+    /* Slide active tail [256..367] back to [0..111] once every 8 calls (16 ms) */
+    if (z_cursor >= 256) {
+        memcpy(z_ring, z_ring + 256, 112 * sizeof(int16_t));
+        memset(z_ring + 112, 0, 256 * sizeof(int16_t));
+        z_cursor = (uint16_t)(z_cursor - 256);
     }
     z_flush_dma_chunk();
 }
@@ -947,9 +1010,11 @@ static void z_speak_phone(void) {
 
     uint16_t inc = (uint16_t)((KNOTS * 8192U) / (uint16_t)len);
     uint16_t pos = (uint16_t)(inc >> 1);
+    int32_t target_q8 = (int32_t)begin << 8;
+    int16_t step_q8 = (int16_t)(((int16_t)(end - begin) << 8) / len);
     uint8_t i;
-    for (i = 0; i < (uint8_t)len; ++i, pos = (uint16_t)(pos + inc)) {
-        int16_t target = (int16_t)(begin + ((int32_t)(end - begin) * i) / len);
+    for (i = 0; i < (uint8_t)len; ++i, pos = (uint16_t)(pos + inc), target_q8 += step_q8) {
+        int16_t target = (int16_t)(target_q8 >> 8);
         if (target < 80)  target = 80;
         if (target > 239) target = 239;
         z_pitch_q4 = (int16_t)(z_pitch_q4 + (((target << 4) - z_pitch_q4 + 4) >> 3));
