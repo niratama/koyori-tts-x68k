@@ -4,10 +4,10 @@
 
 | 対象 | 条件 |
 |---|---|
-| コード: `src/` (`koyori_tables.h` を除く)、`examples/`、`extras/tools/` | [Apache License 2.0](licenses/LICENSE) と [NOTICE](NOTICE) |
-| 音声モデル: `extras/model/koyori_kyr4.bin`、`src/koyori_tables.h`、および本ライブラリを組み込んだ実行ファイルに含まれるモデル由来のデータ | [Koyori Model License 2.0](licenses/LICENSE-model.md) と [Koyori Voice Terms 1.0](licenses/speakers/koyori/NOTICE.md) |
-| 本ライブラリで生成した音声 | [Koyori Voice Terms 1.0](licenses/speakers/koyori/NOTICE.md) |
-| 文書 `README.md`、図 `extras/img/` | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.ja) (ksasao) |
+| コード: `src/koyori_x68k.c`、`build_x68k.ps1`、`ref/KoyoriPico.cpp`、`ref/KoyoriPico.h` | [Apache License 2.0](licenses/LICENSE) と [NOTICE](NOTICE) |
+| 音声モデル: `ref/koyori_kyr4.bin`、`src/koyori_tables.h`、`ref/koyori_tables.h`、および `koyori68k.x` / `bin/*.x` に含まれるモデル由来のデータ | [Koyori Model License 2.0](licenses/LICENSE-model.md) と [Koyori Voice Terms 1.0](licenses/speakers/koyori/NOTICE.md) |
+| 本プログラムで生成した音声 | [Koyori Voice Terms 1.0](licenses/speakers/koyori/NOTICE.md) |
+| 文書 `README.md` | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.ja) |
 | `licenses/` 内の文書 | 各文書の権利者による。元の配布物からそのまま転載 |
 
 ## 再配布の条件
@@ -30,17 +30,19 @@
 ## モデルの変更点
 
 元のモデルは Koyori-TTS Pico / F_Color (形式 KYR4、996バイト、SHA-256 `b7c6545191264cb9dbb7c52cd2c662cd1d7acb95df672f7422971034411e37a0`) です。
-`extras/model/koyori_kyr4.bin` は、公式ページのQRコードから取り出した無変更のデータです。
-`src/koyori_tables.h` では、`extras/tools/gentables.mjs` により次の変換を行っています。
+`ref/koyori_kyr4.bin` は、公式ページのQRコードから取り出した無変更のデータです。
+`src/koyori_tables.h` は `koyori-tts-pico-for-arduino` の `koyori_tables.h`（`ref/koyori_tables.h`）から AVR 固有の `#include <avr/pgmspace.h>` を除去したもので、重みおよび数表の値は一切変更していません。`koyori-tts-pico-for-arduino` 側で行われた変換は次のとおりです。
 
 - 4bitの重みの値を保持したまま、列優先の順序に並べ替え、1個を1バイトに展開した
 - 出力層のうち、8kHz出力で使用しない行 (4kHz以上の帯域と有声度の1つ) を省いた
 - バイアスと量子化スケールを、固定小数点の定数や表に組み込んだ
 
+また、X68000 版（`src/koyori_x68k.c`）では起動時に RAM 上でオフセット配列（`(w+8)*2`）および乗算表 `MUL_4B` を展開していますが、数値計算の結果は元テーブルと同一です。
+
 ## 出典
 
-[Koyori-TTS Pico](https://koyori.yosbase.dev/pico/) (yossy and Koyori-TTS Pico contributors)。
+[Koyori-TTS Pico](https://koyori.yosbase.dev/pico/) (yossy and Koyori-TTS Pico contributors)、および [koyori-tts-pico-for-arduino](https://github.com/ksasao/koyori-tts-pico-for-arduino) / [koyori-tts-pico-for-msx](https://github.com/ksasao/koyori-tts-pico-for-msx) (ksasao)。
 教師モデルと学習データの出典は [THIRD_PARTY_NOTICES.md](licenses/THIRD_PARTY_NOTICES.md)、モデルの詳細は [MODEL_CARD.md](licenses/speakers/koyori/MODEL_CARD.md) に記載されています。
 このリポジトリには元ページのjsQRとqrcode-generatorは含まれていません (原文書が参照するライセンス文のみを収録しています)。
 
-本プロジェクトは非公式の移植版であり、Koyori-TTSの作者による公認および保証はありません。ArduinoおよびMSXは各権利者の商標です。
+本プロジェクトは非公式の移植版であり、Koyori-TTSの作者による公認および保証はありません。SHARP、X68000、ArduinoおよびMSXは各権利者の商標です。
