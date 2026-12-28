@@ -49,39 +49,33 @@ static void adpcm_init(AdpcmEnc *e) {
     e->est = 0; e->step_idx = 0; e->nibble_hi = 0; e->cur_byte = 0; e->out_bytes = 0;
 }
 
-static void adpcm_push_sample(AdpcmEnc *e, int16_t s) {
-    if (e->out_bytes >= ADPCM_BUF_SIZE) return;
-    int16_t diff = (s >> 4) - e->est;
-    uint8_t code = 0;
-    if (diff < 0) { code = 8; diff = -diff; }
-    int16_t step = ADPCM_STEP[e->step_idx];
-    int16_t delta = step >> 3;
-    if (diff >= step) { code |= 4; diff -= step; delta += step; }
-    step >>= 1;
-    if (diff >= step) { code |= 2; diff -= step; delta += step; }
-    step >>= 1;
-    if (diff >= step) { code |= 1; delta += step; }
-    if (code & 8) e->est -= delta; else e->est += delta;
-    if (e->est > 2047) e->est = 2047;
-    else if (e->est < -2048) e->est = -2048;
-    e->step_idx += ADPCM_DIFF[code & 7];
-    if (e->step_idx < 0) e->step_idx = 0;
-    else if (e->step_idx > 48) e->step_idx = 48;
-    if (!e->nibble_hi) {
-        e->cur_byte = code & 0x0F;
-        e->nibble_hi = 1;
-    } else {
-        e->buf[e->out_bytes++] = (uint8_t)(e->cur_byte | ((code & 0x0F) << 4));
-        e->nibble_hi = 0;
-    }
-}
-
 static void adpcm_flush(AdpcmEnc *e) {
     if (e->nibble_hi && e->out_bytes < ADPCM_BUF_SIZE) {
         e->buf[e->out_bytes++] = e->cur_byte;
         e->nibble_hi = 0;
     }
 }
+
+/* Inline single-sample OKI MSM6258V ADPCM encode step using register locals */
+#define ADPCM_ENCODE_NIBBLE(s_val, est_v, sidx_v, code_out) do { \
+    int16_t _diff = ((s_val) >> 4) - (est_v); \
+    uint8_t _code = 0; \
+    if (_diff < 0) { _code = 8; _diff = (int16_t)(-_diff); } \
+    int16_t _step = ADPCM_STEP[(sidx_v)]; \
+    int16_t _delta = _step >> 3; \
+    if (_diff >= _step) { _code |= 4; _diff = (int16_t)(_diff - _step); _delta = (int16_t)(_delta + _step); } \
+    _step >>= 1; \
+    if (_diff >= _step) { _code |= 2; _diff = (int16_t)(_diff - _step); _delta = (int16_t)(_delta + _step); } \
+    _step >>= 1; \
+    if (_diff >= _step) { _code |= 1; _delta = (int16_t)(_delta + _step); } \
+    if (_code & 8) (est_v) = (int16_t)((est_v) - _delta); else (est_v) = (int16_t)((est_v) + _delta); \
+    if ((est_v) > 2047) (est_v) = 2047; \
+    else if ((est_v) < -2048) (est_v) = -2048; \
+    (sidx_v) = (int8_t)((sidx_v) + ADPCM_DIFF[_code & 7]); \
+    if ((sidx_v) < 0) (sidx_v) = 0; \
+    else if ((sidx_v) > 48) (sidx_v) = 48; \
+    (code_out) = _code; \
+} while (0)
 
 static inline int16_t sat16(int32_t x) {
     if (x > 32767) return 32767;
@@ -107,7 +101,86 @@ static int16_t  f0s;
 static uint16_t pitchPhase, rng;
 static uint8_t  maxLevel;
 
-/* a[0..n-1] += (int16_t)(w[0..n-1] * x) (16-bit wrapping, exact match to AVR/Z80) */
+/* Pre-shifted byte-offset weight tables: (w + 8) * 2 in [0..30] for zero-MULS.W macCol! */
+static uint8_t WW_OFF[288];
+static uint8_t WR_OFF[256];
+static uint8_t WO_OFF[384];
+static uint8_t EMB_OFF[560];
+static int g_tables_inited = 0;
+
+static void init_weight_offsets(void) {
+    int i;
+    if (g_tables_inited) return;
+    for (i = 0; i < 288; i++) WW_OFF[i]  = (uint8_t)((WW[i]  + 8) << 1);
+    for (i = 0; i < 256; i++) WR_OFF[i]  = (uint8_t)((WR[i]  + 8) << 1);
+    for (i = 0; i < 384; i++) WO_OFF[i]  = (uint8_t)((WO[i]  + 8) << 1);
+    for (i = 0; i < 560; i++) EMB_OFF[i] = (uint8_t)((EMB[i] + 8) << 1);
+    g_tables_inited = 1;
+}
+
+static inline void build_mul16_tbl(int16_t tbl[16], int16_t x) {
+    int16_t x2 = (int16_t)(x + x);
+    int16_t x3 = (int16_t)(x2 + x);
+    int16_t x4 = (int16_t)(x2 + x2);
+    int16_t x5 = (int16_t)(x4 + x);
+    int16_t x6 = (int16_t)(x4 + x2);
+    int16_t x7 = (int16_t)(x6 + x);
+    int16_t x8 = (int16_t)(x4 + x4);
+    tbl[0]  = (int16_t)(-x8);
+    tbl[1]  = (int16_t)(-x7);
+    tbl[2]  = (int16_t)(-x6);
+    tbl[3]  = (int16_t)(-x5);
+    tbl[4]  = (int16_t)(-x4);
+    tbl[5]  = (int16_t)(-x3);
+    tbl[6]  = (int16_t)(-x2);
+    tbl[7]  = (int16_t)(-x);
+    tbl[8]  = 0;
+    tbl[9]  = x;
+    tbl[10] = x2;
+    tbl[11] = x3;
+    tbl[12] = x4;
+    tbl[13] = x5;
+    tbl[14] = x6;
+    tbl[15] = x7;
+}
+
+/* Zero-MULS.W 4-bit LUT macCol for n=16 or n=24 (4x unrolled MC68000 ASM) */
+static void macCol_off(int16_t *a, const uint8_t *w_off, int16_t x, uint8_t n) {
+    if (x == 0) return;
+    int16_t tbl[16];
+    build_mul16_tbl(tbl, x);
+#ifdef __m68k__
+    const int16_t *tp = tbl;
+    int16_t cnt = (int16_t)((n >> 2) - 1);
+    int32_t idx = 0, tmp;
+    __asm__ __volatile__ (
+        "1:\n\t"
+        "move.b  (%1)+,%4\n\t"
+        "move.w  0(%2,%4.w),%5\n\t"
+        "add.w   %5,(%0)+\n\t"
+        "move.b  (%1)+,%4\n\t"
+        "move.w  0(%2,%4.w),%5\n\t"
+        "add.w   %5,(%0)+\n\t"
+        "move.b  (%1)+,%4\n\t"
+        "move.w  0(%2,%4.w),%5\n\t"
+        "add.w   %5,(%0)+\n\t"
+        "move.b  (%1)+,%4\n\t"
+        "move.w  0(%2,%4.w),%5\n\t"
+        "add.w   %5,(%0)+\n\t"
+        "dbra    %3,1b\n\t"
+        : "+a" (a), "+a" (w_off), "+a" (tp), "+d" (cnt), "+d" (idx), "=&d" (tmp)
+        :
+        : "cc", "memory"
+    );
+#else
+    uint8_t i;
+    for (i = 0; i < n; i++) {
+        a[i] = (int16_t)(a[i] + tbl[w_off[i] >> 1]);
+    }
+#endif
+}
+
+/* Small-n (n=2, 6) macCol using MULS.W */
 static inline void macCol(int16_t *a, const int8_t *w, int16_t x, uint8_t n) {
     if (x == 0 || n == 0) return;
 #ifdef __m68k__
@@ -145,38 +218,39 @@ static inline void load16(int16_t *d, const int16_t *s, uint8_t n) {
 }
 
 static inline const int8_t *embed(uint8_t p) { return EMB + (uint16_t)p * 16; }
+static inline const uint8_t *embed_off(uint8_t p) { return EMB_OFF + (uint16_t)p * 16; }
 static inline uint8_t phoneAt(uint8_t i) { return i < nph ? ph[i] : (uint8_t)pPAU; }
 
 static void net(uint8_t i, uint8_t pos) {
     const uint8_t rev = (uint8_t)(63 - pos);
-    const int8_t *el = embed(phoneAt((uint8_t)(i - 1)));
-    const int8_t *em = embed(ph[i]);
-    const int8_t *er = embed(phoneAt((uint8_t)(i + 1)));
+    const uint8_t pl = phoneAt((uint8_t)(i - 1)), pm = ph[i], pr = phoneAt((uint8_t)(i + 1));
+    const int8_t *el = embed(pl), *er = embed(pr);
+    const uint8_t *el_o = embed_off(pl), *em_o = embed_off(pm), *er_o = embed_off(pr);
     int16_t u[16];
     uint8_t j, pass;
 
     memcpy(acc, sacc, sizeof sacc);
     int16_t kl = TKL[pos], kr = TKL[rev];
-    const int8_t *w = WW;
-    for (j = 0; j < 6; j++, w += 16) macCol(acc, w, (int16_t)((int16_t)(kl * (int16_t)el[j]) >> 4), 16);
-    for (j = 0; j < 6; j++, w += 16) macCol(acc, w, (int16_t)((int16_t)(kr * (int16_t)er[j]) >> 4), 16);
-    macCol(acc, el, TAL[pos], 16);
-    macCol(acc, er, TAL[rev], 16);
-    macCol(acc, em, TA0[pos], 16);
+    const uint8_t *wo = WW_OFF;
+    for (j = 0; j < 6; j++, wo += 16) macCol_off(acc, wo, (int16_t)((int16_t)(kl * (int16_t)el[j]) >> 4), 16);
+    for (j = 0; j < 6; j++, wo += 16) macCol_off(acc, wo, (int16_t)((int16_t)(kr * (int16_t)er[j]) >> 4), 16);
+    macCol_off(acc, el_o, TAL[pos], 16);
+    macCol_off(acc, er_o, TAL[rev], 16);
+    macCol_off(acc, em_o, TA0[pos], 16);
     const int16_t phase = (int16_t)(2 * (int16_t)pos - 63);
-    macCol(acc, w, (int16_t)(phase * 2), 16);
-    macCol(acc, w + 16, TL[pos], 16);
-    macCol(acc, w + 32, TL[rev], 16);
+    macCol_off(acc, wo, (int16_t)(phase * 2), 16);
+    macCol_off(acc, wo + 16, TL[pos], 16);
+    macCol_off(acc, wo + 32, TL[rev], 16);
     for (j = 0; j < 16; j++) u[j] = tanhLookup(TANH1, acc[j]);
     for (pass = 0; pass < 4; pass++) {
         load16(acc, CC, 16);
-        w = WR;
-        for (j = 0; j < 16; j++, w += 16) macCol(acc, w, u[j], 16);
+        wo = WR_OFF;
+        for (j = 0; j < 16; j++, wo += 16) macCol_off(acc, wo, u[j], 16);
         for (j = 0; j < 16; j++) u[j] = (int16_t)(u[j] + tanhLookup(TANH2, acc[j]));
     }
     load16(acc, CZ, 24);
-    w = WO;
-    for (j = 0; j < 16; j++, w += 24) macCol(acc, w, u[j], 24);
+    wo = WO_OFF;
+    for (j = 0; j < 16; j++, wo += 24) macCol_off(acc, wo, u[j], 24);
     int16_t pac[6];
     memcpy(pac, spac, sizeof pac);
     macCol(pac, WP + 23 * 6, (int16_t)(phase * 4), 6);
@@ -233,6 +307,38 @@ static inline uint8_t lerp16(uint8_t a, uint8_t b, uint8_t t) {
 }
 
 static int16_t cosSum(const uint8_t *s, uint8_t angle, uint8_t step, uint8_t n) {
+#ifdef __m68k__
+    int16_t sum = 0;
+    const uint8_t *lcos = LCOS;
+    const uint8_t *expt = EXPT;
+    int16_t cnt = (int16_t)(n - 1);
+    uint16_t ang = (uint16_t)(angle & 127);
+    uint16_t stp = (uint16_t)step;
+    uint16_t t = 0, e = 0;
+    __asm__ __volatile__ (
+        "1:\n\t"
+        "move.b  (%1)+,%5\n\t"
+        "add.b   0(%2,%4.w),%5\n\t"
+        "bcc.s   2f\n\t"
+        "move.b  0(%3,%5.w),%6\n\t"
+        "cmp.w   #33,%4\n\t"
+        "blo.s   3f\n\t"
+        "cmp.w   #96,%4\n\t"
+        "bhs.s   3f\n\t"
+        "sub.w   %6,%0\n\t"
+        "bra.s   2f\n\t"
+        "3:\n\t"
+        "add.w   %6,%0\n\t"
+        "2:\n\t"
+        "add.w   %8,%4\n\t"
+        "andi.w  #127,%4\n\t"
+        "dbra    %7,1b\n\t"
+        : "+d" (sum), "+a" (s), "+a" (lcos), "+a" (expt), "+d" (ang), "+d" (t), "+d" (e), "+d" (cnt)
+        : "d" (stp)
+        : "cc"
+    );
+    return sum;
+#else
     int16_t sum = 0;
     do {
         uint8_t a = angle & 127;
@@ -246,6 +352,7 @@ static int16_t cosSum(const uint8_t *s, uint8_t angle, uint8_t step, uint8_t n) 
         angle = (uint8_t)(angle + step);
     } while (--n);
     return sum;
+#endif
 }
 
 static void storeResponse(int16_t *out, uint8_t k, int16_t v, int8_t up, uint8_t step) {
@@ -321,27 +428,50 @@ static inline void addPulse(uint8_t at, const int16_t *r, int half) {
     uint8_t i;
     if (!half) {
         const int16_t *p = r + 56;
-        for (i = 28; i; i--, p -= 2) ring[at++] += *p;
-        for (i = 29; i; i--, p += 2) ring[at++] += *p;
+        if (at <= 199) {
+            int16_t *dst = ring + at;
+            for (i = 28; i; i--, p -= 2) *dst++ += *p;
+            for (i = 29; i; i--, p += 2) *dst++ += *p;
+        } else {
+            for (i = 28; i; i--, p -= 2) ring[at++] += *p;
+            for (i = 29; i; i--, p += 2) ring[at++] += *p;
+        }
     } else {
         at++;
         const int16_t *p = r + 55;
-        for (i = 28; i; i--, p -= 2) ring[at++] += *p;
-        p = r + 1;
-        for (i = 28; i; i--, p += 2) ring[at++] += *p;
+        if (at <= 200) {
+            int16_t *dst = ring + at;
+            for (i = 28; i; i--, p -= 2) *dst++ += *p;
+            p = r + 1;
+            for (i = 28; i; i--, p += 2) *dst++ += *p;
+        } else {
+            for (i = 28; i; i--, p -= 2) ring[at++] += *p;
+            p = r + 1;
+            for (i = 28; i; i--, p += 2) ring[at++] += *p;
+        }
     }
 }
 
 static void addNoise(uint8_t at, int neg) {
     const int16_t *p = respU + 28;
-    int8_t d = -1;
     uint8_t i;
-    for (i = 57; i; i--) {
-        if (neg) ring[at] = (int16_t)(ring[at] - *p);
-        else     ring[at] = (int16_t)(ring[at] + *p);
-        at++;
-        if (p == respU) d = 1;
-        p += d;
+    if (at <= 199) {
+        int16_t *dst = ring + at;
+        if (!neg) {
+            for (i = 28; i; i--) *dst++ += *p--;
+            for (i = 29; i; i--) *dst++ += *p++;
+        } else {
+            for (i = 28; i; i--) *dst++ -= *p--;
+            for (i = 29; i; i--) *dst++ -= *p++;
+        }
+    } else {
+        if (!neg) {
+            for (i = 28; i; i--) ring[at++] += *p--;
+            for (i = 29; i; i--) ring[at++] += *p++;
+        } else {
+            for (i = 28; i; i--) ring[at++] -= *p--;
+            for (i = 29; i; i--) ring[at++] -= *p++;
+        }
     }
 }
 
@@ -574,25 +704,62 @@ static int parse_text(const char *text) {
 static int16_t g_prev_pcm = 0;
 
 static void emit_ring_samples(uint8_t start_idx, int count, int upsample_2x) {
+    int16_t est = g_adpcm.est;
+    int8_t sidx = g_adpcm.step_idx;
+    uint8_t nibble_hi = g_adpcm.nibble_hi;
+    uint8_t cur_byte = g_adpcm.cur_byte;
+    uint32_t out_bytes = g_adpcm.out_bytes;
+    uint8_t *dst = g_adpcm.buf + out_bytes;
+    int16_t prev = g_prev_pcm;
     int i;
-    for (i = 0; i < count; i++) {
-        uint8_t pos = (uint8_t)(start_idx + i);
-        int32_t v = ring[pos];
-        ring[pos] = 0;
-        /* ring[] has 4 fractional bits (~[-2000..+2000]); << 4 maps cleanly to 16-bit PCM */
-        int16_t s = sat16(v << 4);
-        if (upsample_2x) {
-            int16_t mid = (int16_t)(((int32_t)g_prev_pcm + (int32_t)s) >> 1);
-            adpcm_push_sample(&g_adpcm, mid);
-            adpcm_push_sample(&g_adpcm, s);
-            g_prev_pcm = s;
-        } else {
-            adpcm_push_sample(&g_adpcm, s);
+
+    if (upsample_2x) {
+        /* 2x upsample emits 2 nibbles = 1 full byte per input sample (zero nibble_hi branch!) */
+        for (i = 0; i < count; i++) {
+            uint8_t pos = (uint8_t)(start_idx + i);
+            int32_t v = ring[pos];
+            ring[pos] = 0;
+            int16_t s = sat16(v << 4);
+            int16_t mid = (int16_t)(((int32_t)prev + (int32_t)s) >> 1);
+            prev = s;
+            if (out_bytes < ADPCM_BUF_SIZE) {
+                uint8_t c0, c1;
+                ADPCM_ENCODE_NIBBLE(mid, est, sidx, c0);
+                ADPCM_ENCODE_NIBBLE(s,   est, sidx, c1);
+                *dst++ = (uint8_t)(c0 | (c1 << 4));
+                out_bytes++;
+            }
+        }
+    } else {
+        for (i = 0; i < count; i++) {
+            uint8_t pos = (uint8_t)(start_idx + i);
+            int32_t v = ring[pos];
+            ring[pos] = 0;
+            int16_t s = sat16(v << 4);
+            if (out_bytes < ADPCM_BUF_SIZE) {
+                uint8_t c;
+                ADPCM_ENCODE_NIBBLE(s, est, sidx, c);
+                if (!nibble_hi) {
+                    cur_byte = c;
+                    nibble_hi = 1;
+                } else {
+                    *dst++ = (uint8_t)(cur_byte | (c << 4));
+                    out_bytes++;
+                    nibble_hi = 0;
+                }
+            }
         }
     }
+    g_prev_pcm = prev;
+    g_adpcm.est = est;
+    g_adpcm.step_idx = sidx;
+    g_adpcm.nibble_hi = nibble_hi;
+    g_adpcm.cur_byte = cur_byte;
+    g_adpcm.out_bytes = out_bytes;
 }
 
 static int synthesize_koyori_x68k(const char *text, int upsample_2x) {
+    init_weight_offsets();
     if (!parse_text(text)) {
         printf("Error: unsupported character or too many phonemes.\n");
         return -1;
@@ -651,7 +818,7 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Pico for X68000 v1.0.0 (996B neural TTS, MC68000 ASM)\n");
+    printf("Koyori-TTS Pico for X68000 v1.1.0 (996B neural TTS, 4-bit LUT + 68k ASM)\n");
     printf("Usage: koyori68k.x [options] [kana/romaji text]\n");
     printf("Options:\n");
     printf("  -15k      Output 15.625 kHz ADPCM (2x midpoint-interpolated, default)\n");
@@ -691,7 +858,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("Koyori-TTS Pico for X68000 v1.0.0 (%d Hz ADPCM)\n", sr);
+    printf("Koyori-TTS Pico for X68000 v1.1.0 (%d Hz ADPCM)\n", sr);
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();
     int frames = synthesize_koyori_x68k(text, upsample_2x);
