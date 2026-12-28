@@ -30,8 +30,8 @@ import struct
 import sys
 import zipfile
 
-MAX_NOUNS = 12000
-MAX_VERBS = 10000
+DEFAULT_NOUNS = 4500
+DEFAULT_VERBS = 2500
 
 # Colloquial reading overrides where SudachiDict's lowest-cost entry is formal/archaic
 OVERRIDES = {
@@ -51,6 +51,12 @@ OVERRIDES = {
     "年末年始": "ネンマツネンシ",
     "大晦日": "オオミソカ",
     "正月": "ショウガツ",
+    "拾っ": "ヒロッ",
+    "拾う": "ヒロウ",
+    "拾い": "ヒロイ",
+    "納め": "オサメ",
+    "飲み会": "ノミカイ",
+    "楽しみ": "タノシミ",
 }
 
 
@@ -82,10 +88,14 @@ def encode_kana(reading):
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: python tools/build_dic.py <path/to/small_lex.zip> [out_path]")
+        print("Usage: python tools/build_dic.py <path/to/small_lex.zip> [out_path] [--full]")
         sys.exit(1)
-    zip_path = sys.argv[1]
-    out_path = sys.argv[2] if len(sys.argv) > 2 else "DIC.DAT"
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    is_full = "--full" in sys.argv[1:]
+    zip_path = args[0]
+    out_path = args[1] if len(args) > 1 else "DIC.DAT"
+    max_nouns = 12000 if is_full else DEFAULT_NOUNS
+    max_verbs = 10000 if is_full else DEFAULT_VERBS
 
     nouns = {}   # surface -> (cost, kana_bytes)
     verbs = {}   # surface -> (cost, kana_bytes)
@@ -139,11 +149,11 @@ def main():
         else:
             nouns[surf] = (-10000, kb)
 
-    # Balanced selection: top MAX_NOUNS + top MAX_VERBS (deduplicated by lowest cost)
+    # Balanced selection: top max_nouns + top max_verbs (deduplicated by lowest cost)
     merged = {}
-    for surf, val in sorted(nouns.items(), key=lambda kv: kv[1][0])[:MAX_NOUNS]:
+    for surf, val in sorted(nouns.items(), key=lambda kv: kv[1][0])[:max_nouns]:
         merged[surf] = val
-    for surf, val in sorted(verbs.items(), key=lambda kv: kv[1][0])[:MAX_VERBS]:
+    for surf, val in sorted(verbs.items(), key=lambda kv: kv[1][0])[:max_verbs]:
         if surf not in merged or val[0] < merged[surf][0]:
             merged[surf] = val
     word_list = [(surf.encode("cp932"), kb) for surf, (_, kb) in merged.items()]

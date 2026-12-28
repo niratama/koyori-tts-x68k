@@ -1,29 +1,37 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
  *
- * dic_g2p_sjis.h - Fast external Shift-JIS dictionary (DIC.DAT) pre-resolver
- * Built from SudachiDict (Apache License 2.0): 14,000 kanji compounds/okurigana
- * + 3,758 single kanji in native MC68000 Big-Endian format (~225 KB).
- * Runs in O(L log N) (~0.02-0.05 sec on MC68000).
+ * dic_g2p_sjis.h - Zero-malloc on-disk cached binary-search Shift-JIS dictionary (DIC.DAT)
+ * Built from SudachiDict (Apache License 2.0) in MC68000 Big-Endian native format.
+ *
+ * Uses only ~3 KB of static RAM (1 KB first-byte bucket index + 2 x 1 KB sector cache)
+ * and reads only a few KB per sentence via fseek/fread, making it fast even on real
+ * X68000 5.25" 2HD FDDs while supporting any DIC.DAT size (~120 KB compact or ~330 KB full).
  */
 #ifndef DIC_G2P_SJIS_H
 #define DIC_G2P_SJIS_H
 
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
+#define DIC_CACHE_SZ 1024
+
 typedef struct {
-    uint8_t       *raw;
-    uint32_t       n_words;
-    uint32_t       n_kanji;
-    const uint8_t *first_idx_raw;
-    const uint8_t *word_offs_raw;
-    const uint8_t *word_pool;
-    const uint8_t *kanji_entries_raw;
-    const uint8_t *kanji_pool;
-    int            loaded;
+    FILE    *fp;
+    uint32_t n_words;
+    uint32_t n_kanji;
+    uint32_t off_word_offs;
+    uint32_t off_word_pool;
+    uint32_t off_kanji_ent;
+    uint32_t off_kanji_pool;
+    uint32_t file_sz;
+    uint32_t first_idx[257];          /* 1,028 B in RAM */
+    uint8_t  cbuf[2][DIC_CACHE_SZ];   /* 2,048 B sector cache (slot 0: index, slot 1: pool) */
+    uint32_t cbase[2];
+    uint32_t clen[2];
+    uint32_t disk_reads;
+    int      loaded;
 } FastDic;
 
 static FastDic g_dic;
@@ -44,6 +52,28 @@ static inline uint32_t dic_be32(const uint8_t *p) {
 #endif
 }
 
+/* Read len bytes at file offset off using 1 KB cache slot (0=index, 1=pool) */
+static int dic_read_cached(int slot, uint32_t off, uint8_t *dst, uint32_t len) {
+    if (off + len > g_dic.file_sz) return 0;
+    if (off >= g_dic.cbase[slot] && (off + len) <= (g_dic.cbase[slot] + g_dic.clen[slot])) {
+        memcpy(dst, g_dic.cbuf[slot] + (off - g_dic.cbase[slot]), (size_t)len);
+        return 1;
+    }
+    /* Align cache base to 512-byte boundary (FDD/HDD sector friendly) unless len crosses it */
+    uint32_t base = off & ~511UL;
+    if ((off + len) > (base + DIC_CACHE_SZ)) base = off;
+    uint32_t to_read = g_dic.file_sz - base;
+    if (to_read > DIC_CACHE_SZ) to_read = DIC_CACHE_SZ;
+    if (fseek(g_dic.fp, (long)base, SEEK_SET) != 0) return 0;
+    uint32_t got = (uint32_t)fread(g_dic.cbuf[slot], 1, (size_t)to_read, g_dic.fp);
+    g_dic.cbase[slot] = base;
+    g_dic.clen[slot] = got;
+    g_dic.disk_reads++;
+    if ((off - base) + len > got) return 0;
+    memcpy(dst, g_dic.cbuf[slot] + (off - base), (size_t)len);
+    return 1;
+}
+
 static int dic_load(const char *path) {
     if (g_dic.loaded) return 1;
     FILE *fp = fopen(path, "rb");
@@ -52,32 +82,39 @@ static int dic_load(const char *path) {
     long sz = ftell(fp);
     fseek(fp, 0, SEEK_SET);
     if (sz < 20 + 257 * 4) { fclose(fp); return 0; }
-    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
-    if (!buf) { fclose(fp); return 0; }
-    if ((long)fread(buf, 1, (size_t)sz, fp) != sz) { free(buf); fclose(fp); return 0; }
-    fclose(fp);
-    if (memcmp(buf, "KDIC", 4) != 0) { free(buf); return 0; }
 
-    uint32_t n_words = dic_be32(buf + 4);
-    uint32_t n_kanji = dic_be32(buf + 8);
-    uint32_t wpool_sz = dic_be32(buf + 12);
-    uint32_t kpool_sz = dic_be32(buf + 16);
-    uint32_t off = 20;
-    const uint8_t *first_idx_raw = buf + off; off += 257 * 4;
-    const uint8_t *word_offs_raw = buf + off; off += n_words * 4;
-    const uint8_t *word_pool     = buf + off; off += wpool_sz;
-    const uint8_t *kanji_entries = buf + off; off += n_kanji * 4;
-    const uint8_t *kanji_pool    = buf + off; off += kpool_sz;
-    if ((long)off > sz) { free(buf); return 0; }
+    uint8_t hdr[20];
+    if (fread(hdr, 1, 20, fp) != 20 || memcmp(hdr, "KDIC", 4) != 0) {
+        fclose(fp);
+        return 0;
+    }
+    uint32_t n_words  = dic_be32(hdr + 4);
+    uint32_t n_kanji  = dic_be32(hdr + 8);
+    uint32_t wpool_sz = dic_be32(hdr + 12);
+    uint32_t kpool_sz = dic_be32(hdr + 16);
 
-    g_dic.raw = buf;
+    uint8_t fraw[257 * 4];
+    if (fread(fraw, 1, sizeof(fraw), fp) != sizeof(fraw)) {
+        fclose(fp);
+        return 0;
+    }
+    int i;
+    for (i = 0; i < 257; i++) g_dic.first_idx[i] = dic_be32(fraw + i * 4);
+
+    uint32_t off = 20 + 257 * 4;
+    g_dic.off_word_offs  = off; off += n_words * 4;
+    g_dic.off_word_pool  = off; off += wpool_sz;
+    g_dic.off_kanji_ent  = off; off += n_kanji * 4;
+    g_dic.off_kanji_pool = off; off += kpool_sz;
+    if ((long)off > sz) { fclose(fp); return 0; }
+
+    g_dic.fp = fp;
     g_dic.n_words = n_words;
     g_dic.n_kanji = n_kanji;
-    g_dic.first_idx_raw = first_idx_raw;
-    g_dic.word_offs_raw = word_offs_raw;
-    g_dic.word_pool = word_pool;
-    g_dic.kanji_entries_raw = kanji_entries;
-    g_dic.kanji_pool = kanji_pool;
+    g_dic.file_sz = (uint32_t)sz;
+    g_dic.cbase[0] = g_dic.cbase[1] = 0;
+    g_dic.clen[0]  = g_dic.clen[1]  = 0;
+    g_dic.disk_reads = 0;
     g_dic.loaded = 1;
     return 1;
 }
@@ -90,38 +127,63 @@ static int dic_cmp_key(const uint8_t *rec, const uint8_t *s, int slen) {
     return klen - slen;
 }
 
-/* Binary search exact match of s[0..slen-1] in word_offs[lo..hi-1] */
-static const uint8_t *dic_find_word(const uint8_t *s, int slen) {
+/* On-disk binary search for exact match of s[0..slen-1]; writes [read_len][kana_ids...] to rd_out */
+static int dic_find_word(const uint8_t *s, int slen, uint8_t *rd_out) {
     uint8_t b0 = s[0];
-    int32_t lo = (int32_t)dic_be32(g_dic.first_idx_raw + (uint32_t)b0 * 4);
-    int32_t hi = (int32_t)dic_be32(g_dic.first_idx_raw + (uint32_t)(b0 + 1) * 4) - 1;
+    int32_t lo = (int32_t)g_dic.first_idx[b0];
+    int32_t hi = (int32_t)g_dic.first_idx[b0 + 1] - 1;
+    uint8_t obuf[4], rec[48];
+
     while (lo <= hi) {
         int32_t mid = (lo + hi) >> 1;
-        uint32_t woff = dic_be32(g_dic.word_offs_raw + (uint32_t)mid * 4);
-        const uint8_t *rec = g_dic.word_pool + woff;
+        if (!dic_read_cached(0, g_dic.off_word_offs + (uint32_t)mid * 4, obuf, 4)) return 0;
+        uint32_t woff = dic_be32(obuf);
+        uint32_t pool_abs = g_dic.off_word_pool + woff;
+        uint32_t avail = g_dic.file_sz - pool_abs;
+        uint32_t rlen = avail < 46 ? avail : 46;
+        if (!dic_read_cached(1, pool_abs, rec, rlen)) return 0;
         int c = dic_cmp_key(rec, s, slen);
-        if (c == 0) return rec + 1 + rec[0]; /* points to [read_len][kana_ids...] */
+        if (c == 0) {
+            int klen = rec[0];
+            int rdlen = rec[1 + klen];
+            if (1 + klen + 1 + rdlen <= (int)rlen) {
+                memcpy(rd_out, rec + 1 + klen, (size_t)(1 + rdlen));
+                return 1;
+            }
+            return 0;
+        }
         if (c < 0) lo = mid + 1;
         else       hi = mid - 1;
     }
-    return NULL;
+    return 0;
 }
 
-/* Binary search single kanji by 2-byte CP932 code */
-static const uint8_t *dic_find_kanji(uint16_t sjis) {
+/* On-disk binary search for single kanji by 2-byte CP932 code */
+static int dic_find_kanji(uint16_t sjis, uint8_t *rd_out) {
     int32_t lo = 0, hi = (int32_t)g_dic.n_kanji - 1;
+    uint8_t ent[4], krec[32];
+
     while (lo <= hi) {
         int32_t mid = (lo + hi) >> 1;
-        const uint8_t *ent = g_dic.kanji_entries_raw + (uint32_t)mid * 4;
+        if (!dic_read_cached(0, g_dic.off_kanji_ent + (uint32_t)mid * 4, ent, 4)) return 0;
         uint16_t key = dic_be16(ent);
         if (key == sjis) {
             uint16_t roff = dic_be16(ent + 2);
-            return g_dic.kanji_pool + roff; /* points to [read_len][kana_ids...] */
+            uint32_t pool_abs = g_dic.off_kanji_pool + roff;
+            uint32_t avail = g_dic.file_sz - pool_abs;
+            uint32_t rlen = avail < 32 ? avail : 32;
+            if (!dic_read_cached(1, pool_abs, krec, rlen)) return 0;
+            int rdlen = krec[0];
+            if (1 + rdlen <= (int)rlen) {
+                memcpy(rd_out, krec, (size_t)(1 + rdlen));
+                return 1;
+            }
+            return 0;
         }
         if (key < sjis) lo = mid + 1;
         else            hi = mid - 1;
     }
-    return NULL;
+    return 0;
 }
 
 /* Append encoded kana_ids ([read_len][ids...]) as Shift-JIS Katakana to out[] */
@@ -132,7 +194,6 @@ static int dic_emit_kana_sjis(const uint8_t *rd, uint8_t *out, int pos, int max_
         if (id == 91) {
             out[pos++] = 0x81; out[pos++] = 0x5B; /* ー */
         } else if (id >= 1 && id <= 86) {
-            /* U+30A1..U+30F6 -> SJIS 0x8340..0x8396 (skipping 0x7F) */
             uint8_t idx = (uint8_t)(id - 1);
             out[pos++] = 0x83;
             out[pos++] = (uint8_t)(idx >= 0x3F ? (0x41 + idx) : (0x40 + idx));
@@ -146,12 +207,13 @@ static int dic_is_sjis_kanji(uint8_t c0, uint8_t c1) {
     return (c0 >= 0x88 && c0 <= 0x9F) || (c0 >= 0xE0 && c0 <= 0xFC);
 }
 
-/* Pre-resolve Shift-JIS kanji words via DIC.DAT into Katakana SJIS (leaves digits/counters/kana for awa-g2p) */
-static void dic_preprocess_sjis(const char *in, char *out, int max_out) {
+/* Pre-resolve Shift-JIS kanji words via on-disk DIC.DAT; returns count of kanji replacements */
+static int dic_preprocess_sjis(const char *in, char *out, int max_out) {
     const uint8_t *s = (const uint8_t *)in;
     int len = (int)strlen(in);
-    int i = 0, pos = 0;
+    int i = 0, pos = 0, replaced = 0;
     int prev_was_digit = 0;
+    uint8_t rd[36];
 
     while (i < len && pos < max_out - 4) {
         uint8_t c0 = s[i];
@@ -196,6 +258,7 @@ static void dic_preprocess_sjis(const char *in, char *out, int max_out) {
                 if (COUNTERS[ci].sjis == code) {
                     pos = dic_emit_kana_sjis(COUNTERS[ci].rd, (uint8_t *)out, pos, max_out);
                     i += 2;
+                    replaced++;
                     prev_was_digit = 0;
                     break;
                 }
@@ -204,25 +267,32 @@ static void dic_preprocess_sjis(const char *in, char *out, int max_out) {
         }
 
         if (dic_is_sjis_kanji(c0, c1) && !prev_was_digit) {
-            int rem = len - i;
-            int max_l = rem < 12 ? rem : 12;
-            const uint8_t *rd = NULL;
-            int match_l = 0, try_l;
-            for (try_l = max_l; try_l >= 4; try_l--) {
-                rd = dic_find_word(s + i, try_l);
-                if (rd) { match_l = try_l; break; }
+            /* Collect valid Shift-JIS character boundary lengths in [4..12] (avoids mid-char seeks!) */
+            int lens[6], nl = 0, p = i;
+            while (p < len && (p - i) < 12 && nl < 6) {
+                uint8_t b = s[p];
+                p += (b < 0x80 || (b >= 0xA1 && b <= 0xDF)) ? 1 : 2;
+                if (p <= len && (p - i) >= 4) lens[nl++] = p - i;
             }
-            if (rd) {
+            int match_l = 0, li;
+            for (li = nl - 1; li >= 0; li--) {
+                if (dic_find_word(s + i, lens[li], rd)) {
+                    match_l = lens[li];
+                    break;
+                }
+            }
+            if (match_l > 0) {
                 pos = dic_emit_kana_sjis(rd, (uint8_t *)out, pos, max_out);
                 i += match_l;
+                replaced++;
                 prev_was_digit = 0;
                 continue;
             }
             uint16_t code = (uint16_t)(((uint16_t)c0 << 8) | c1);
-            rd = dic_find_kanji(code);
-            if (rd) {
+            if (dic_find_kanji(code, rd)) {
                 pos = dic_emit_kana_sjis(rd, (uint8_t *)out, pos, max_out);
                 i += 2;
+                replaced++;
                 prev_was_digit = 0;
                 continue;
             }
@@ -233,6 +303,7 @@ static void dic_preprocess_sjis(const char *in, char *out, int max_out) {
         i += 2;
     }
     out[pos] = '\0';
+    return replaced;
 }
 
 #endif /* DIC_G2P_SJIS_H */

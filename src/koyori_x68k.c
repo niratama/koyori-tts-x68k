@@ -1458,7 +1458,7 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Pico for X68000 v1.7.0 (996B neural TTS + awa-g2p/DIC.DAT + DMA)\n");
+    printf("Koyori-TTS Pico for X68000 v1.7.1 (996B neural TTS + awa-g2p/DIC.DAT + DMA)\n");
     printf("Usage: koyori68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -stream   Real-time streaming playback via Linked-Chain ADPCM DMA\n");
@@ -1515,7 +1515,7 @@ int main(int argc, char **argv) {
 
     int use_g2p = (g2p_mode > 0) || (g2p_mode == 0 && should_use_awa_g2p(text));
     if (use_g2p) dic_load("DIC.DAT");
-    printf("Koyori-TTS Pico for X68000 v1.7.0 (%d Hz ADPCM%s%s%s)\n",
+    printf("Koyori-TTS Pico for X68000 v1.7.1 (%d Hz ADPCM%s%s%s)\n",
            sr, use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "",
            half_mode ? ", 32ms-half" : "",
            stream_mode ? ", DMA stream" : "");
