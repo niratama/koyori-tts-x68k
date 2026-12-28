@@ -1,35 +1,83 @@
 # koyori-tts-x68k
 
-超軽量日本語ニューラル音声合成モデル **[Koyori-TTS Pico](https://koyori.yosbase.dev/pico/)（996 バイト）** を、**SHARP X68000（Human68k / MC68000 / OKI MSM6258V ADPCM）** 向けに移植した非公式ポートです。
+超軽量日本語ニューラル音声合成モデル **[Koyori-TTS Pico](https://koyori.yosbase.dev/pico/)（996 バイト）** を、**SHARP X68000（Human68k / MC68000 / OKI MSM6258V ADPCM）** 向けに移植・極限最適化した非公式ポートです。
 
-計算方式は [ksasao/koyori-tts-pico-for-arduino](https://github.com/ksasao/koyori-tts-pico-for-arduino) および [ksasao/koyori-tts-pico-for-msx](https://github.com/ksasao/koyori-tts-pico-for-msx) をベースにしており、浮動小数点・`<math.h>`・`malloc` ゼロ、MC68000 アセンブリ（`macCol`）で高速化しています。
+計算方式は [ksasao/koyori-tts-pico-for-arduino](https://github.com/ksasao/koyori-tts-pico-for-arduino) および [ksasao/koyori-tts-pico-for-msx](https://github.com/ksasao/koyori-tts-pico-for-msx) をベースにしており、**浮動小数点・`<math.h>`・`malloc` ゼロ**の純 C ＋ **フル MC68000 アセンブリ**で実装しています。
 
 > [!NOTE]
 > 非公式の移植版であり、Koyori-TTS の作者による公認および保証はありません。
 
 ## 特徴
 
-- **極小バイナリ**: `koyori68k.x` 単体 **72.4 KB**（外部ファイル不要）
-- **Shift-JIS / UTF-8 / ローマ字 入力対応**: Human68k のコマンドラインから Shift-JIS のひらがな・カタカナ、またはローマ字をそのまま入力して発声できます（`^` / `↓` でアクセント核、空白でアクセント句区切り）
-- **OKI MSM6258V ADPCM 出力**:
-  - `-15k`（デフォルト）：15.625 kHz（8 kHz 波形を中点補間で 2 倍アップサンプル）
-  - `-7k`：7.8125 kHz（1:1 ネイティブ出力、省バッファ）
+- **X68000 単体でリアルタイム・ストリーミング発声**: ハードウェア・リンクアレイチェイン DMA（`_iocs_adpcmlot`）により、発声開始 **0.12〜0.33 秒** で途切れなく喋り続けます（`Underruns: 0`）。
+  - **25 MHz（X68000 Z / XVI OC）**: 無劣化・毎フレーム推論・15.625 kHz ADPCM でも **RTF 0.84×** で完全リアルタイム
+  - **16 MHz（X68000 XVI 実機相当）**: `-half`（32 ms 更新）で 7.8125 kHz（**RTF 0.66×**）・15.625 kHz（**RTF 0.88×**）ともに完全リアルタイム
+  - **10 MHz（初代 X68000 相当）**: `-half -7k` で **RTF 1.11×**（2.44 秒の音声を 2.73 秒で合成）
+- **極小バイナリ**: `koyori68k.x` 単体 **76.8 KB**（外部辞書・外部モデルファイル不要）
+- **Shift-JIS / UTF-8 / ローマ字 入力対応**: Human68k のコマンドラインから Shift-JIS のひらがな・カタカナ、またはローマ字をそのまま入力できます（`^` / `↓` でアクセント核、空白でアクセント句区切り）。
+- **MC68000 極限最適化**:
+  - 32 KB 事前計算 `MUL_4B` LUT ＋ **6 並列レジスタ常駐 68k ASM 行列積**（`MULS.W` ゼロ、**22 クロック/MAC**）
+  - 256B ミラー `LCOS` ＋キャリー分岐 `bcc` による **68k ASM 対数余弦変換**（`cosSum`）
+  - 事前ミラー展開＋4 倍アンロール **68k ASM 重畳加算**（`overlapAdd`）
+  - 全状態レジスタ常駐 **68k ASM OKI ADPCM エンコーダ**（`-7k`）
+
+---
 
 ## X68000 (Human68k) での使い方
+
+ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.5.0.x`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases) から入手できます。
 
 ```text
 C>koyori68k.x -help
 C>koyori68k.x
-C>koyori68k.x こんにちわ、こより ぴ^こです。
+C>koyori68k.x -stream
+C>koyori68k.x -stream -7k
+C>koyori68k.x -half -stream -7k "あしたわ しごと おさめです。"
 C>koyori68k.x "konnichiwa, koyori pi^ko desu."
-C>koyori68k.x -7k おはよう ございま^す。
 ```
 
 | オプション | 説明 |
 |---|---|
+| `-stream` | リンクアレイチェイン DMA（`_iocs_adpcmlot`）によるリアルタイム・ストリーミング再生（`-rt` も可） |
+| `-half` | 32 ms 間隔（1フレームおき）の NN 推論＋応答更新モード（`-fast` も可、XVI 16 MHz でリアルタイム対応） |
 | `-15k` | 15.625 kHz ADPCM 出力（2倍中点補間、デフォルト） |
-| `-7k` | 7.8125 kHz ADPCM 出力（1:1 出力、バッファ半分） |
-| `-help` | ヘルプ表示 |
+| `-7k` | 7.8125 kHz ADPCM 出力（1:1 ネイティブ出力、高速・省バッファ） |
+| `-help` | ヘルプ表示（`-h`, `--help`, `-?` も可） |
+
+---
+
+## 実測ベンチマーク（XM6 / 100% 速度）
+
+### 1. クロック別リアルタイム性能（`v1.5.0`）
+
+測定例文：
+- デフォルト文：`こんにちわ、こより ぴ^こです。`（153 フレーム / 2.44 秒）
+- 短文：`あしたわ しごと おさめです。`（118 フレーム / 1.88 秒）
+- 長文：`あしたわ しごと おさめです。そのあとに かいしゃの みんなで のみかいです。たのしみですね。`（387 フレーム / 6.19 秒）
+
+| クロック | モード | デフォルト文 (2.44s) | 短文 (1.88s) | 長文 6.19s (`-stream`) |
+|---|---|---:|---:|---|
+| **25 MHz**（Z / XVI OC） | `-15k`（無劣化） | **2.07s (RTF 0.84×)** | **1.68s (RTF 0.89×)** | Start **0.33s**, **Underruns: 0** |
+| **25 MHz**（Z / XVI OC） | `-half -15k` | **1.43s (RTF 0.58×)** | **1.16s (RTF 0.61×)** | Start **0.16s**, **Underruns: 0** |
+| **25 MHz**（Z / XVI OC） | `-half -7k` | **1.08s (RTF 0.44×)** | **0.89s (RTF 0.47×)** | Start **0.12s**, **Underruns: 0** |
+| **16 MHz**（XVI 実機） | `-half -15k` | **2.16s (RTF 0.88×)** | **1.76s (RTF 0.93×)** | Start **0.24s**, **Underruns: 0** |
+| **16 MHz**（XVI 実機） | `-half -7k` | **1.62s (RTF 0.66×)** | **1.35s (RTF 0.71×)** | Start **0.18s**, **Underruns: 0** |
+| **16 MHz**（XVI 実機） | `-7k`（無劣化） | 2.60s (RTF 1.06×) | 2.12s (RTF 1.12×) | （バッチ再生推奨） |
+| **10 MHz**（初代機） | `-half -7k` | **2.73s (RTF 1.11×)** | **2.26s (RTF 1.20×)** | （バッチ再生推奨） |
+| **10 MHz**（初代機） | `-half -15k` | **3.63s (RTF 1.48×)** | **2.95s (RTF 1.56×)** | （バッチ再生推奨） |
+
+### 2. 最適化の歩み（デフォルト文 2.44 秒 / `-7k`）
+
+| バージョン | 主な最適化内容 | 10 MHz | 25 MHz |
+|---|---|---:|---:|
+| `v1.0.0` | 初期 X68000 移植（`MULS.W` 積和） | 8.07s (3.30×) | 3.19s (1.30×) |
+| `v1.1.0` | 4-bit LUT `macCol`・`cosSum` ASM・ブロック ADPCM | 6.35s (2.60×) | 2.51s (1.02×) |
+| `v1.2.0` | 32 KB `MUL_4B` ＋ 6並列レジスタ常駐 ASM（22 cyc/MAC） | 5.29s (2.16×) | **2.10s (0.86×)** |
+| `v1.3.0` | ハードウェア・リンクアレイチェイン DMA ストリーミング（`-stream`） | 5.29s (2.16×) | **2.09s (0.85×)** |
+| `v1.4.0` | `WW` 6並列 ASM・12-bit 直接 ADPCM・`-half` 追加 | 4.98s (2.04×) | **1.97s (0.80×)** |
+| `v1.5.0` | `overlapAdd` ASM・`LCOS256`・7k ADPCM ASM（`-half` 併用） | **2.73s (1.11×)** | **1.08s (0.44×)** |
+
+---
 
 ## ビルド方法（Windows / PowerShell）
 
@@ -38,6 +86,8 @@ C>koyori68k.x -7k おはよう ございま^す。
 ```powershell
 .\build_x68k.ps1
 ```
+
+---
 
 ## ライセンス
 
