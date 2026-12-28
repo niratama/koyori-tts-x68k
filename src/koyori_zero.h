@@ -523,12 +523,18 @@ static void z_adpcm_enc_pairs_68k(const int16_t *src, uint8_t *dst, int n_pairs,
 }
 
 static inline uint8_t z_scaled(uint8_t gain, uint8_t weight) {
+#ifdef __m68k__
+    uint16_t g = gain, w = weight;
+    __asm__ ("mulu.w %1,%0" : "+d"(g) : "d"(w) : "cc");
+    return (uint8_t)((g + 64U) >> 7);
+#else
     return (uint8_t)(((uint16_t)gain * weight + 64) >> 7);
+#endif
 }
 
 /* Build scaled impulse buf[0..n-1] = u*ga + v*gb (single-mul fast path when u==v or ga==0 or gb==0) */
-static void z_build_buf(const int8_t *u, const int8_t *v, uint8_t ga, uint8_t gb,
-                        int n, int is_noise, int16_t *buf) {
+static __attribute__((noinline)) void z_build_buf(const int8_t *u, const int8_t *v, uint8_t ga, uint8_t gb,
+                                                  int n, int is_noise, int16_t *buf) {
     int i;
     if (u == v) {
         int16_t g = (int16_t)ga + (int16_t)gb;
@@ -562,7 +568,7 @@ static void z_build_buf(const int8_t *u, const int8_t *v, uint8_t ga, uint8_t gb
 }
 
 /* Stamp symmetric shift==0 impulse buf[0..n-1] (optionally negated) into z_ring */
-static void z_add_sym0(const int16_t *buf, int n, uint8_t negate) {
+static __attribute__((noinline)) void z_add_sym0(const int16_t *buf, int n, uint8_t negate) {
     uint8_t right = (uint8_t)(z_cursor + VR + 1);
     uint8_t left = (uint8_t)(right - 1);
     int i;
@@ -653,8 +659,8 @@ static void z_add_sym0(const int16_t *buf, int n, uint8_t negate) {
     }
 }
 
-/* Stamp periodic impulse with quarter-sample shift (0..4) using ZERO muls.w for shift! */
-static void z_stamp_periodic(const uint8_t *a, const uint8_t *b, uint8_t mix, uint8_t shift) {
+/* Stamp periodic impulse with quarter-sample shift (0..4) using 68000 ASM (zero muls.w for shift!) */
+static __attribute__((noinline)) void z_stamp_periodic(const uint8_t *a, const uint8_t *b, uint8_t mix, uint8_t shift) {
     uint8_t ga = z_scaled(a[2], (uint8_t)(128 - mix));
     uint8_t gb = z_scaled(b[2], mix);
     if (!(ga | gb)) return;
@@ -668,6 +674,146 @@ static void z_stamp_periodic(const uint8_t *a, const uint8_t *b, uint8_t mix, ui
     }
     uint8_t right = (uint8_t)(z_cursor + VR + 1);
     uint8_t left = (uint8_t)(right - 1);
+#ifdef __m68k__
+    if (left >= (uint8_t)VR && (int)right + (VR + 1) <= 256) {
+        int16_t *pl = z_ring + left + 1;
+        int16_t *pr = z_ring + right;
+        const int16_t *pb = pbuf + 1;
+        int16_t last = pbuf[0];
+        int16_t cnt = (int16_t)(VR - 1);
+        if (shift == 1) {
+            __asm__ __volatile__ (
+                "1:\n\t"
+                "move.w  (%0)+,%%d1\n\t"      /* val */
+                "move.w  %3,%%d2\n\t"         /* last */
+                "sub.w   %%d1,%%d2\n\t"
+                "addq.w  #2,%%d2\n\t"
+                "asr.w   #2,%%d2\n\t"         /* d = q */
+                "move.w  %%d1,%%d0\n\t"
+                "add.w   %%d2,%%d0\n\t"       /* val + d */
+                "add.w   %%d0,-(%1)\n\t"
+                "bvc.s   2f\n\t"
+                "bmi.s   3f\n\t"
+                "move.w  #-32768,(%1)\n\t"
+                "bra.s   2f\n\t"
+                "3: move.w #32767,(%1)\n\t"
+                "2:\n\t"
+                "sub.w   %%d2,%3\n\t"         /* last - d */
+                "add.w   %3,(%2)\n\t"
+                "bvc.s   4f\n\t"
+                "bmi.s   5f\n\t"
+                "move.w  #-32768,(%2)\n\t"
+                "bra.s   4f\n\t"
+                "5: move.w #32767,(%2)\n\t"
+                "4: addq.l #2,%2\n\t"
+                "move.w  %%d1,%3\n\t"         /* last = val */
+                "dbra    %4,1b\n\t"
+                : "+a"(pb), "+a"(pl), "+a"(pr), "+d"(last), "+d"(cnt)
+                : : "d0", "d1", "d2", "cc", "memory"
+            );
+        } else if (shift == 2) {
+            __asm__ __volatile__ (
+                "1:\n\t"
+                "move.w  (%0)+,%%d1\n\t"
+                "move.w  %3,%%d2\n\t"
+                "sub.w   %%d1,%%d2\n\t"
+                "addq.w  #2,%%d2\n\t"
+                "asr.w   #2,%%d2\n\t"
+                "add.w   %%d2,%%d2\n\t"       /* d = 2*q */
+                "move.w  %%d1,%%d0\n\t"
+                "add.w   %%d2,%%d0\n\t"
+                "add.w   %%d0,-(%1)\n\t"
+                "bvc.s   2f\n\t"
+                "bmi.s   3f\n\t"
+                "move.w  #-32768,(%1)\n\t"
+                "bra.s   2f\n\t"
+                "3: move.w #32767,(%1)\n\t"
+                "2:\n\t"
+                "sub.w   %%d2,%3\n\t"
+                "add.w   %3,(%2)\n\t"
+                "bvc.s   4f\n\t"
+                "bmi.s   5f\n\t"
+                "move.w  #-32768,(%2)\n\t"
+                "bra.s   4f\n\t"
+                "5: move.w #32767,(%2)\n\t"
+                "4: addq.l #2,%2\n\t"
+                "move.w  %%d1,%3\n\t"
+                "dbra    %4,1b\n\t"
+                : "+a"(pb), "+a"(pl), "+a"(pr), "+d"(last), "+d"(cnt)
+                : : "d0", "d1", "d2", "cc", "memory"
+            );
+        } else if (shift == 3) {
+            __asm__ __volatile__ (
+                "1:\n\t"
+                "move.w  (%0)+,%%d1\n\t"
+                "move.w  %3,%%d2\n\t"
+                "sub.w   %%d1,%%d2\n\t"
+                "addq.w  #2,%%d2\n\t"
+                "asr.w   #2,%%d2\n\t"
+                "move.w  %%d2,%%d0\n\t"
+                "add.w   %%d2,%%d2\n\t"
+                "add.w   %%d0,%%d2\n\t"       /* d = 3*q */
+                "move.w  %%d1,%%d0\n\t"
+                "add.w   %%d2,%%d0\n\t"
+                "add.w   %%d0,-(%1)\n\t"
+                "bvc.s   2f\n\t"
+                "bmi.s   3f\n\t"
+                "move.w  #-32768,(%1)\n\t"
+                "bra.s   2f\n\t"
+                "3: move.w #32767,(%1)\n\t"
+                "2:\n\t"
+                "sub.w   %%d2,%3\n\t"
+                "add.w   %3,(%2)\n\t"
+                "bvc.s   4f\n\t"
+                "bmi.s   5f\n\t"
+                "move.w  #-32768,(%2)\n\t"
+                "bra.s   4f\n\t"
+                "5: move.w #32767,(%2)\n\t"
+                "4: addq.l #2,%2\n\t"
+                "move.w  %%d1,%3\n\t"
+                "dbra    %4,1b\n\t"
+                : "+a"(pb), "+a"(pl), "+a"(pr), "+d"(last), "+d"(cnt)
+                : : "d0", "d1", "d2", "cc", "memory"
+            );
+        } else { /* shift == 4 */
+            __asm__ __volatile__ (
+                "1:\n\t"
+                "move.w  (%0)+,%%d1\n\t"
+                "move.w  %3,%%d2\n\t"
+                "sub.w   %%d1,%%d2\n\t"
+                "addq.w  #2,%%d2\n\t"
+                "asr.w   #2,%%d2\n\t"
+                "asl.w   #2,%%d2\n\t"         /* d = 4*q */
+                "move.w  %%d1,%%d0\n\t"
+                "add.w   %%d2,%%d0\n\t"
+                "add.w   %%d0,-(%1)\n\t"
+                "bvc.s   2f\n\t"
+                "bmi.s   3f\n\t"
+                "move.w  #-32768,(%1)\n\t"
+                "bra.s   2f\n\t"
+                "3: move.w #32767,(%1)\n\t"
+                "2:\n\t"
+                "sub.w   %%d2,%3\n\t"
+                "add.w   %3,(%2)\n\t"
+                "bvc.s   4f\n\t"
+                "bmi.s   5f\n\t"
+                "move.w  #-32768,(%2)\n\t"
+                "bra.s   4f\n\t"
+                "5: move.w #32767,(%2)\n\t"
+                "4: addq.l #2,%2\n\t"
+                "move.w  %%d1,%3\n\t"
+                "dbra    %4,1b\n\t"
+                : "+a"(pb), "+a"(pl), "+a"(pr), "+d"(last), "+d"(cnt)
+                : : "d0", "d1", "d2", "cc", "memory"
+            );
+        }
+        int16_t tq = (int16_t)(last >> 2);
+        int16_t tail = (shift == 1) ? tq : (shift == 2) ? (int16_t)(tq + tq) : (shift == 3) ? (int16_t)(tq + tq + tq) : (int16_t)(tq << 2);
+        pl[-1] = z_sat_add(pl[-1], tail);
+        pr[0]  = z_sat_add(pr[0],  (int16_t)(last - tail));
+        return;
+    }
+#endif
     int16_t last = pbuf[0];
     int i;
     for (i = 1; i <= VR; ++i) {
@@ -684,7 +830,7 @@ static void z_stamp_periodic(const uint8_t *a, const uint8_t *b, uint8_t mix, ui
     z_ring[right] = z_sat_add(z_ring[right], (int16_t)(last - tail));
 }
 
-static void z_sound(const uint8_t *a, const uint8_t *b, uint8_t mix) {
+static __attribute__((noinline)) void z_sound(const uint8_t *a, const uint8_t *b, uint8_t mix) {
     uint8_t pitch = (uint8_t)((z_pitch_q4 + 8) >> 4);
     uint8_t ga_n = z_scaled(a[3], (uint8_t)(128 - mix));
     uint8_t gb_n = z_scaled(b[3], mix);
@@ -709,7 +855,10 @@ static void z_sound(const uint8_t *a, const uint8_t *b, uint8_t mix) {
             z_phase = (uint16_t)(z_phase + pitch);
             if (z_phase >= 8192) {
                 z_phase = (uint16_t)(z_phase - 8192);
-                uint8_t shift = (uint8_t)((4U * z_phase + (pitch >> 1)) / pitch);
+                /* Fast 0..4 quotient without 32-bit __udivsi3 */
+                uint16_t rem = (uint16_t)((z_phase << 2) + (pitch >> 1));
+                uint8_t shift = 0;
+                while (rem >= pitch && shift < 4) { rem = (uint16_t)(rem - pitch); shift++; }
                 z_stamp_periodic(a, b, mix, shift);
             }
             sbuf[out_k++] = z_ring[z_cursor];
@@ -739,7 +888,15 @@ static void z_sound(const uint8_t *a, const uint8_t *b, uint8_t mix) {
     for (out_k = 0; out_k < 32; out_k++) {
         int16_t x = sbuf[out_k];
         if (z_skip_lead) {
+            /* Only break out of leading silence on an even sample so nibble_hi stays 0 for ASM fast path! */
             if (x > -16 && x < 16) continue;
+            if ((out_k & 1) != 0 && z_upsample_2x) {
+                /* Prepend 1 silent sample so remaining count in block is even -> nibble_hi == 0 */
+                z_adpcm_push(0);
+                z_samples++;
+            } else if (!z_upsample_2x) {
+                while ((32 - out_k) & 3) { z_adpcm_push(0); z_samples += 2; break; }
+            }
             z_skip_lead = 0;
         }
         int16_t s = z_scale_q7_to_s12(x);
@@ -750,6 +907,11 @@ static void z_sound(const uint8_t *a, const uint8_t *b, uint8_t mix) {
             else { z_adpcm_push((int16_t)((z_decim_prev + s) >> 1)); z_decim_phase = 0; }
         }
         z_samples++;
+    }
+    /* Ensure byte-alignment after leading-silence exit so all subsequent blocks hit ASM fast path */
+    if (!z_skip_lead && g_adpcm.nibble_hi) {
+        z_adpcm_push(0);
+        z_decim_phase = 0;
     }
     z_flush_dma_chunk();
 }
