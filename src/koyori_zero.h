@@ -963,8 +963,8 @@ static __attribute__((noinline)) void z_sound(const uint8_t *a, const uint8_t *b
                 }
                 z_samples++;
             }
-            if (!z_skip_lead && g_adpcm.nibble_hi) {
-                z_adpcm_push(0);
+            if (!z_skip_lead) {
+                if (g_adpcm.nibble_hi) z_adpcm_push(0);
                 z_decim_phase = 0;
             }
         }
