@@ -1,0 +1,7 @@
+*.o
+*.elf
+*.exe
+*.pcm
+*.wav
+_upstream/
+toolchains/
