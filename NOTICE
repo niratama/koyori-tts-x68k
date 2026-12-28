@@ -49,3 +49,16 @@ JavaScript frontend, a waveform synthesizer, and QR model transport.
 The rights holder has authorized the distribution of this F_Color model.
 The model and generated speech remain subject to LICENSE-model.md and
 speakers/koyori/NOTICE.md. See speakers/koyori/MODEL_CARD.md for details.
+
+------------------------------------------------------------------------
+Koyori-TTS Zero
+Copyright 2026 yossy and Koyori-TTS Zero contributors
+
+Original code is provided under the Apache License, Version 2.0.
+Speaker data (src/zero_voice.h, src/zero_phrase.h, and the model portion
+of the executable) and generated speech are governed separately under
+Koyori Model License 2.0 and Koyori Voice Terms 1.0.
+
+Zero derives its speaker controls from Koyori-TTS Large C. It replaces
+runtime neural inference with a context tree, a prosody model and
+symmetric impulse response tables (native 16 kHz synthesis).

@@ -1468,6 +1468,8 @@ done:
     return g_rs.frames;
 }
 
+#include "koyori_zero.h"
+
 /* Default SJIS phrase: "こんにちわ、こより ぴ^こです。" */
 static const uint8_t DEFAULT_SJIS[] = {
     0x82,0xB1, 0x82,0xF1, 0x82,0xC9, 0x82,0xBF, 0x82,0xED, 0x81,0x41,
@@ -1476,24 +1478,25 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Pico for X68000 v1.7.2 (996B neural TTS + awa-g2p/DIC.DAT + DMA)\n");
+    printf("Koyori-TTS Pico/Zero for X68000 v1.8.0 (Pico 996B NN / Zero 0-NN + DIC.DAT + DMA)\n");
     printf("Usage: koyori68k.x [options] [text]\n");
     printf("Options:\n");
+    printf("  -zero     Use Koyori-TTS Zero engine (0-NN, native 16kHz, real-time on 10MHz!)\n");
     printf("  -stream   Real-time streaming playback via Linked-Chain ADPCM DMA\n");
-    printf("  -half     32ms half-rate NN + response update (real-time on XVI 16MHz!)\n");
-    printf("  -15k      Output 15.625 kHz ADPCM (2x midpoint-interpolated, default)\n");
-    printf("  -7k       Output 7.8125 kHz ADPCM (native 1:1, half buffer)\n");
+    printf("  -half     32ms half-rate NN + response update (Pico mode, real-time on XVI 16MHz)\n");
+    printf("  -15k      Output 15.625 kHz ADPCM (default)\n");
+    printf("  -7k       Output 7.8125 kHz ADPCM (half buffer)\n");
     printf("  -g2p      Force awa-g2p (kanji + numbers + English -> kana)\n");
     printf("  -raw      Disable awa-g2p (direct kana + '^' accent or Romaji)\n");
     printf("  -dicfile <path>  Specify external dictionary file (default: DIC.DAT)\n");
     printf("  -help     Show this help message\n");
     printf("Notes:\n");
-    printf("  By default, Shift-JIS/UTF-8 kanji & digits automatically use awa-g2p\n");
-    printf("  (1,200 kanji), while pure kana ('^') & Romaji use the native parser.\n");
+    printf("  By default, Shift-JIS/UTF-8 kanji, digits & mixed English auto-enable awa-g2p,\n");
+    printf("  while pure kana ('^') & Romaji use the native parser.\n");
     printf("Examples:\n");
-    printf("  koyori68k.x -stream -7k\n");
+    printf("  koyori68k.x -zero -stream <SJIS kanji text>\n");
     printf("  koyori68k.x -stream -half <SJIS kanji text>\n");
-    printf("  koyori68k.x -g2p -stream \"X68000\"\n");
+    printf("  koyori68k.x -zero -dicfile DIC_FULL.DAT -stream <SJIS kanji text>\n");
 }
 
 int main(int argc, char **argv) {
@@ -1503,6 +1506,7 @@ int main(int argc, char **argv) {
     int adpcm_mode = 0x0403;
     int stream_mode = 0;
     int half_mode = 0;
+    int zero_mode = 0;
     const char *dic_path = "DIC.DAT";
     int g2p_mode = 0; /* 0: auto, 1: force -g2p, -1: -raw */
     int i;
@@ -1512,6 +1516,10 @@ int main(int argc, char **argv) {
             strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-?") == 0) {
             print_help();
             return 0;
+        } else if (strcmp(argv[i], "-zero") == 0 || strcmp(argv[i], "-z") == 0) {
+            zero_mode = 1;
+        } else if (strcmp(argv[i], "-pico") == 0) {
+            zero_mode = 0;
         } else if (strcmp(argv[i], "-7k") == 0 || strcmp(argv[i], "-8k") == 0) {
             upsample_2x = 0;
             sr = 7812;
@@ -1537,14 +1545,17 @@ int main(int argc, char **argv) {
 
     int use_g2p = (g2p_mode > 0) || (g2p_mode == 0 && should_use_awa_g2p(text));
     if (use_g2p) dic_load(dic_path);
-    printf("Koyori-TTS Pico for X68000 v1.7.2 (%d Hz ADPCM%s%s%s)\n",
+    printf("Koyori-TTS %s for X68000 v1.8.0 (%d Hz ADPCM%s%s%s)\n",
+           zero_mode ? "Zero" : "Pico",
            sr, use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "",
-           half_mode ? ", 32ms-half" : "",
+           (!zero_mode && half_mode) ? ", 32ms-half" : "",
            stream_mode ? ", DMA stream" : "");
     init_weight_offsets();
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();
-    int frames = synthesize_koyori_x68k(text, upsample_2x, stream_mode, adpcm_mode, half_mode, g2p_mode);
+    int frames = zero_mode
+        ? synthesize_koyori_zero_x68k(text, upsample_2x, stream_mode, adpcm_mode, g2p_mode)
+        : synthesize_koyori_x68k(text, upsample_2x, stream_mode, adpcm_mode, half_mode, g2p_mode);
     struct iocs_time t1 = _iocs_ontime();
     if (frames <= 0) return 1;
     int elapsed_cs = t1.sec - t0.sec;
@@ -1569,7 +1580,9 @@ int main(int argc, char **argv) {
     }
     printf("Finished.\n");
 #else
-    int frames = synthesize_koyori_x68k(text, upsample_2x, stream_mode, adpcm_mode, half_mode, g2p_mode);
+    int frames = zero_mode
+        ? synthesize_koyori_zero_x68k(text, upsample_2x, stream_mode, adpcm_mode, g2p_mode)
+        : synthesize_koyori_x68k(text, upsample_2x, stream_mode, adpcm_mode, half_mode, g2p_mode);
     if (frames <= 0) return 1;
     printf("Synthesized %d frames (%lu ADPCM bytes)\n", frames, (unsigned long)g_adpcm.out_bytes);
     FILE *fp = fopen("out_koyori_x68k.pcm", "wb");

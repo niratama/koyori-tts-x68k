@@ -1,0 +1,540 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * koyori_zero.h - Koyori-TTS Zero (0-NN decision-tree + 16 kHz overlap-add) for X68000
+ * Adapted from https://github.com/yossy79/Koyori-TTS-Zero (Apache-2.0 code;
+ * speaker data in zero_voice.h / zero_phrase.h under Koyori Model License 2.0).
+ *
+ * Outputs 12-bit signed PCM directly into koyori_x68k's OKI MSM6258V ADPCM encoder
+ * with Linked-Array-Chain DMA streaming (-stream) at 15.625 kHz (-15k) or 7.8125 kHz (-7k).
+ */
+#ifndef KOYORI_ZERO_H
+#define KOYORI_ZERO_H
+
+#include <stdint.h>
+#include <limits.h>
+
+#ifndef FLASH
+#define FLASH
+#endif
+#include "zero_voice.h"
+#include "zero_phrase.h"
+
+enum { Z_PAUSE = 3, Z_EOS = 255, Z_MASK = 63, Z_ACCENT = 64, Z_NUCLEUS = 128 };
+#ifndef Z_GAP
+#define Z_GAP 16
+#endif
+
+static const uint8_t z_vowel[] = {4,15,33,9,23,1,26,0};
+static const uint8_t z_row_c[] = {0,5,6,7,8,10,11,12,13,14,16,17,18,19,20,21,22,24,25,27,28,29,30,31,32,34,35,36};
+static const uint8_t z_kana_rows[] = {
+    7,0,7,1,7,2,7,3,7,4,88,48,89,49,90,50,91,51,92,52,
+    168,216,177,81,170,218,171,219,172,220,184,32,25,81,6,194,218,187,35,188,
+    36,120,121,122,123,124,64,8,136,65,9,137,42,10,138,67,11,139,68,12,
+    140,104,105,106,107,108,7,208,7,210,7,212,152,153,154,155,156,7,200,7,
+    7,4,5
+};
+static const uint8_t z_alphabet[] = {
+    132,5,7,8,137,10,11,13,143,16,17,0,19,21,151,24,154,27,29,31,161,0,34,0,35,36
+};
+static const uint8_t z_palatal[] = {
+    0,0,0,0,0,6,0,7,0,0,0,12,0,14,0,0,16,18,0,20,0,22,0,0,25,0,0,28,0,30,30,7,0,0,0,0,16
+};
+
+static uint8_t  z_toks[1024];
+static uint16_t z_tok_pos, z_tok_len;
+static const uint8_t *z_in_ptr;
+static uint8_t  z_ch, z_next_vowel, z_last_vowel, z_level;
+
+static uint8_t  z_context[2 * WINDOW + 1], z_cursor;
+static uint16_t z_seed, z_phase;
+static int16_t  z_pitch_q4, z_ring[256];
+static const uint8_t *z_previous;
+
+/* Output / streaming state */
+static uint32_t z_samples;
+static int      z_skip_lead;
+static int      z_upsample_2x;
+static int      z_decim_phase;
+static int16_t  z_decim_prev;
+static int      z_stream_mode;
+static int      z_adpcm_mode;
+static int      z_adpcm_chunk_bytes;
+
+static inline uint16_t z_word_at(const uint8_t *p) {
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+
+static inline int16_t z_sat_add(int16_t a, int16_t b) {
+#ifdef __m68k__
+    int16_t r = a;
+    __asm__ volatile (
+        "add.w %1, %0\n\t"
+        "bvc.s 1f\n\t"
+        "bmi.s 2f\n\t"
+        "move.w #-32768, %0\n\t"
+        "bra.s 1f\n\t"
+        "2: move.w #32767, %0\n\t"
+        "1:"
+        : "+d"(r) : "d"(b) : "cc"
+    );
+    return r;
+#else
+    int32_t s = (int32_t)a + (int32_t)b;
+    if (s > 32767) return 32767;
+    if (s < -32768) return -32768;
+    return (int16_t)s;
+#endif
+}
+
+/* Read next character from UTF-8 or Shift-JIS (CP932) or ASCII Romaji */
+static uint8_t z_read_char(void) {
+    uint8_t a = *z_in_ptr;
+    if (a == 0) return 0;
+    z_in_ptr++;
+    if (a < 128) return (a >= 'A' && a <= 'Z') ? (uint8_t)(a + 32) : a;
+
+    /* UTF-8 3-byte Japanese (0xE2/0xE3/0xEF) */
+    if ((a & 0xF0) == 0xE0 && (z_in_ptr[0] & 0xC0) == 0x80 && (z_in_ptr[1] & 0xC0) == 0x80) {
+        uint8_t b = *z_in_ptr++;
+        uint8_t c = *z_in_ptr++;
+        uint16_t u = (uint16_t)(((uint16_t)(a & 15) << 12) | ((uint16_t)(b & 63) << 6) | (c & 63));
+        if (u >= 0x30A1 && u <= 0x30F6) u = (uint16_t)(u - 0x60);
+        if (u == 0x3094) u = 0x3076; /* ゔ -> ぶ */
+        else if (u == 0x3095) u = 0x304B; /* ゕ -> か */
+        else if (u == 0x3096) u = 0x3051; /* ゖ -> け */
+        if (u >= 0x3041 && u <= 0x3093) return (uint8_t)(128 + (u - 0x3041));
+        if (u == 0x3001 || u == 0x3002 || u == 0xFF0C || u == 0xFF0E || u == 0xFF01 || u == 0xFF1F) return ',';
+        if (u == 0x3000 || u == 0x30FB || u == 0xFF0F) return ' ';
+        if (u == 0x30FC) return '-';
+        if (u == 0x2193) return '^';
+        return 127;
+    }
+
+    /* Shift-JIS (CP932) 2-byte */
+    uint8_t c1 = *z_in_ptr;
+    if (c1 == 0) return 127;
+    z_in_ptr++;
+    if (a == 0x82 && c1 >= 0x9F && c1 <= 0xF1) {
+        return (uint8_t)(128 + (c1 - 0x9F));
+    }
+    if (a == 0x83 && c1 >= 0x40 && c1 <= 0x96 && c1 != 0x7F) {
+        uint8_t idx = (uint8_t)((c1 >= 0x80) ? (c1 - 0x41) : (c1 - 0x40));
+        if (idx == 83) idx = 53;      /* ヴ -> ぶ */
+        else if (idx == 84) idx = 10; /* ヵ -> か */
+        else if (idx == 85) idx = 16; /* ヶ -> け */
+        if (idx <= 82) return (uint8_t)(128 + idx);
+    }
+    if (a == 0x81) {
+        switch (c1) {
+            case 0x40: case 0x45: case 0x5E: return ' ';
+            case 0x41: case 0x42: case 0x43: case 0x44: case 0x48: case 0x49: return ',';
+            case 0x5B: return '-';
+            case 0xAB: return '^';
+        }
+    }
+    return 127;
+}
+
+static inline uint8_t z_roman(uint8_t a) {
+    return (a >= 'a' && a <= 'z') ? z_alphabet[a - 'a'] : 0;
+}
+
+static uint8_t z_read_text_token(void) {
+    if (z_next_vowel) {
+        uint8_t t = z_next_vowel;
+        z_next_vowel = 0;
+        return t;
+    }
+    if (!z_level) {
+        z_ch = z_read_char();
+        z_level = 1;
+        return Z_PAUSE;
+    }
+    while (z_ch == '|' || z_ch == ' ' || z_ch == '\'') {
+        if (z_ch != '\'') z_level = 1;
+        z_ch = z_read_char();
+    }
+    if (!z_ch) {
+        if (z_level == 1) return Z_EOS;
+        z_level = 1;
+        return Z_PAUSE;
+    }
+    uint8_t a = z_ch, b = 0, v = 0;
+    z_ch = z_read_char();
+    if (a == ',' || a == '.' || a == '!' || a == '?') {
+        z_level = 1;
+        return Z_PAUSE;
+    }
+    if (a == '-') {
+        v = z_last_vowel;
+    } else if (a >= 128) {
+        uint8_t entry = z_kana_rows[a - 128];
+        if (entry == 7) {
+            /* Fallback for standalone small kana (ぁぃぅぇぉゃゅょゎ) -> full-size */
+            uint8_t idx = (uint8_t)(a - 128);
+            if (idx <= 8 && (idx & 1) == 0) entry = z_kana_rows[idx + 1];
+            else if (idx == 66 || idx == 68 || idx == 70) entry = z_kana_rows[idx + 1];
+            else if (idx == 77) entry = z_kana_rows[78];
+        }
+        b = z_row_c[entry >> 3];
+        v = z_vowel[entry & 7];
+        if (v == 15 && (z_ch == 194 || z_ch == 196 || z_ch == 198)) {
+            uint8_t pal = z_palatal[b];
+            if (pal) {
+                b = pal;
+                v = (z_ch == 194) ? 4 : (z_ch == 196) ? 33 : 23;
+                z_ch = z_read_char();
+            }
+        } else if (z_ch == 128 || z_ch == 130 || z_ch == 132 || z_ch == 134 || z_ch == 136) {
+            /* Foreign loanword combos: ファ/フィ/フェ/フォ, ティ/ディ, ウィ/ウェ/ウォ, チェ/シェ/ジェ */
+            static const uint8_t sm_v[5] = {4, 15, 33, 9, 23};
+            v = sm_v[(z_ch - 128) >> 1];
+            z_ch = z_read_char();
+        }
+    } else {
+        uint8_t c = z_roman(a);
+        if (c & 128) v = c & 63;
+        else if (a == 'n' && !(z_roman(z_ch) & 128) && z_ch != 'y') v = 1;
+        else if (a == 'q' || (a == z_ch && c)) v = 26;
+        else if (c) {
+            b = c;
+            if ((a == 'c' || a == 's') && z_ch == 'h') { b = (a == 's') ? 30 : 7; z_ch = z_read_char(); }
+            else if (a == 't' && z_ch == 's') { b = 32; z_ch = z_read_char(); }
+            else if (z_ch == 'y') { b = z_palatal[b]; z_ch = z_read_char(); }
+            if (!(z_roman(z_ch) & 128)) return 0;
+            v = z_roman(z_ch) & 63;
+            z_ch = z_read_char();
+            if (v == 15 && (b == 29 || b == 31 || b == 36)) b = (b == 29) ? 30 : (b == 31) ? 7 : 16;
+            if (v == 33 && (b == 31 || b == 13)) b = (b == 31) ? 32 : 10;
+        }
+    }
+    if (!v) return 0;
+    z_last_vowel = v;
+    uint8_t fl = (z_level == 2) ? Z_ACCENT : 0;
+    if (z_ch == '^') {
+        fl = Z_NUCLEUS | Z_ACCENT;
+        z_level = 3;
+        z_ch = z_read_char();
+    } else if (z_level == 1) {
+        z_level = 2;
+    }
+    if (!b) return (uint8_t)(v | fl);
+    z_next_vowel = (uint8_t)(v | fl);
+    return (uint8_t)(b | fl);
+}
+
+static int z_parse_text(const char *text) {
+    z_in_ptr = (const uint8_t *)text;
+    z_ch = 0; z_next_vowel = 0; z_last_vowel = 0; z_level = 0;
+    z_tok_len = 0; z_tok_pos = 0;
+    for (;;) {
+        uint8_t t = z_read_text_token();
+        if (t == 0) return 0;
+        if (z_tok_len >= (uint16_t)(sizeof(z_toks) - 1)) return 0;
+        z_toks[z_tok_len++] = t;
+        if (t == Z_EOS) return 1;
+    }
+}
+
+static const uint8_t *z_select_leaf(uint8_t l, uint8_t p, uint8_t r) {
+    const uint8_t *a = nodes + z_word_at(root + 2 * p);
+    for (;;) {
+        uint8_t q = *a++, yes;
+        if (q == 255) return a;
+        if (q < 74) yes = (q < 37) ? (l == q) : (r == q - 37);
+        else yes = (uint8_t)((flags[(q < 82) ? l : r] & (1U << ((q - 74) & 7))) != 0);
+        if (yes) a += z_word_at(a);
+        a += 2;
+    }
+}
+
+static inline void z_flush_dma_chunk(void) {
+#ifdef __m68k__
+    if (!z_stream_mode) return;
+    uint32_t clen = g_adpcm.out_bytes - g_rs.chunk_off;
+    if ((int)clen >= z_adpcm_chunk_bytes && g_rs.nchunks < 256) {
+        int nc = g_rs.nchunks;
+        g_rs.chain[nc].addr = g_adpcm.buf + g_rs.chunk_off;
+        g_rs.chain[nc].len  = (unsigned short)clen;
+        g_rs.chain[nc].next = NULL;
+        if (nc > 0) g_rs.chain[nc - 1].next = &g_rs.chain[nc];
+        __asm__ __volatile__ ("" ::: "memory");
+        if (!g_rs.started && nc + 1 >= g_rs.preroll_chunks) {
+            struct iocs_time ts1 = _iocs_ontime();
+            g_stream_start_cs = ts1.sec - g_rs.ts0.sec;
+            if (g_stream_start_cs < 0) g_stream_start_cs += 8640000;
+            _iocs_adpcmlot(&g_rs.chain[0], z_adpcm_mode);
+            g_rs.started = 1;
+        } else if (g_rs.started && _iocs_adpcmsns() == 0) {
+            g_stream_underruns++;
+            _iocs_adpcmlot(&g_rs.chain[nc], z_adpcm_mode);
+        }
+        g_rs.nchunks = nc + 1;
+        g_rs.chunk_off = g_adpcm.out_bytes;
+    }
+#endif
+}
+
+static inline void z_adpcm_push(int16_t s12) {
+    uint8_t code;
+    ADPCM_ENCODE_NIBBLE12(s12, g_adpcm.est, g_adpcm.step_idx, ADPCM_STEP, ADPCM_DIFF, code);
+    if (!g_adpcm.nibble_hi) {
+        g_adpcm.cur_byte = code;
+        g_adpcm.nibble_hi = 1;
+    } else {
+        if (g_adpcm.out_bytes < ADPCM_BUF_SIZE) {
+            g_adpcm.buf[g_adpcm.out_bytes++] = (uint8_t)(g_adpcm.cur_byte | (code << 4));
+        }
+        g_adpcm.nibble_hi = 0;
+    }
+}
+
+static void z_emit_sample(void) {
+    int16_t x = z_ring[z_cursor];
+    z_ring[z_cursor++] = 0;
+
+    if (z_skip_lead) {
+        if (x > -16 && x < 16) return;
+        z_skip_lead = 0;
+    }
+
+    /* Convert Q7 ring sample to clean 12-bit signed PCM (-2047..+2047) with soft headroom */
+    int16_t s = (int16_t)(x >> 2);
+    if (s > 1600)       s = (int16_t)(1600 + ((s - 1600) >> 2));
+    else if (s < -1600) s = (int16_t)(-1600 - ((-s - 1600) >> 2));
+    if (s > 2047) s = 2047;
+    else if (s < -2047) s = -2047;
+
+    if (z_upsample_2x) {
+        z_adpcm_push((int16_t)s);
+    } else {
+        if (!z_decim_phase) {
+            z_decim_prev = (int16_t)s;
+            z_decim_phase = 1;
+        } else {
+            z_adpcm_push((int16_t)((z_decim_prev + (int16_t)s) >> 1));
+            z_decim_phase = 0;
+        }
+    }
+    z_samples++;
+    if ((z_samples & 255U) == 0) z_flush_dma_chunk();
+}
+
+static inline uint8_t z_scaled(uint8_t gain, uint8_t weight) {
+    return (uint8_t)(((uint16_t)gain * weight + 64) >> 7);
+}
+
+static void z_stamp(const uint8_t *a, const uint8_t *b, uint8_t mix,
+                    uint8_t noise, uint8_t shift, uint8_t negate) {
+    uint8_t ga = z_scaled(a[2 + noise], (uint8_t)(128 - mix));
+    uint8_t gb = z_scaled(b[2 + noise], mix);
+    if (!(ga | gb)) return;
+    const uint8_t *table = noise ? aperiodic : periodic;
+    uint8_t n = noise ? (UR + 1) : (VR + 1);
+    const int8_t *u = (const int8_t *)(table + (uint16_t)a[noise] * n);
+    const int8_t *v = (const int8_t *)(table + (uint16_t)b[noise] * n);
+    uint8_t right = (uint8_t)(z_cursor + VR + 1);
+    uint8_t left = (uint8_t)(right - 1);
+    int16_t last = 0;
+    uint8_t i;
+    for (i = 0; i < n; ++i) {
+        int16_t value = (int16_t)((int16_t)(*u++) * (int16_t)ga + (int16_t)(*v++) * (int16_t)gb);
+        if (noise) {
+            value = (int16_t)((value + 4) >> 3);
+            if (negate) value = (int16_t)(-value);
+        }
+        if (!i) {
+            last = value;
+            continue;
+        }
+        int16_t d = (int16_t)(((last - value + 2) >> 2) * (int16_t)shift);
+        z_ring[left]  = z_sat_add(z_ring[left],  (int16_t)(value + d)); left--;
+        z_ring[right] = z_sat_add(z_ring[right], (int16_t)(last - d));  right++;
+        last = value;
+    }
+    int16_t tail = (int16_t)((last >> 2) * (int16_t)shift);
+    z_ring[left]  = z_sat_add(z_ring[left],  tail);
+    z_ring[right] = z_sat_add(z_ring[right], (int16_t)(last - tail));
+}
+
+static void z_sound(const uint8_t *a, const uint8_t *b, uint8_t mix) {
+    uint8_t pitch = (uint8_t)((z_pitch_q4 + 8) >> 4);
+    uint8_t j, i;
+    for (j = 0; j < 32; j = (uint8_t)(j + Z_GAP)) {
+        z_seed ^= (uint16_t)(z_seed << 7);
+        z_seed ^= (uint16_t)(z_seed >> 9);
+        z_seed ^= (uint16_t)(z_seed << 8);
+        uint8_t at = (uint8_t)(z_seed & (Z_GAP - 1));
+        for (i = 0; i < Z_GAP; ++i) {
+            if (i == at) z_stamp(a, b, mix, 1, 0, (uint8_t)((z_seed >> 8) & 1));
+            z_phase = (uint16_t)(z_phase + pitch);
+            if (z_phase >= 8192) {
+                z_phase = (uint16_t)(z_phase - 8192);
+                uint8_t shift = (uint8_t)((4U * z_phase + (pitch >> 1)) / pitch);
+                z_stamp(a, b, mix, 0, shift, 0);
+            }
+            z_emit_sample();
+        }
+    }
+}
+
+static void z_speak_phone(void) {
+    uint8_t p = z_context[WINDOW] & Z_MASK;
+    const uint8_t *leaf = z_select_leaf(z_context[WINDOW - 1] & Z_MASK, p, z_context[WINDOW + 1] & Z_MASK);
+    int16_t begin = leaf[1], end = leaf[2], dur = 0;
+    uint8_t pattern = 0;
+    uint8_t lo = WINDOW, hi = WINDOW, j;
+    while (lo && (z_context[lo] & Z_MASK) != Z_PAUSE) --lo;
+    while (hi < 2 * WINDOW && (z_context[hi] & Z_MASK) != Z_PAUSE) ++hi;
+    for (j = 0; j <= 2 * WINDOW; ++j) {
+        uint8_t tok = z_context[j];
+        uint8_t kind = (j < lo || j > hi || (tok & Z_MASK) == Z_PAUSE) ? 0 :
+                       (tok & Z_NUCLEUS) ? 3 : (tok & Z_ACCENT) ? 2 : 1;
+        if (PHR_POS(j)) pattern = (uint8_t)((pattern << 2) | kind);
+        const uint8_t *w = prosody + j * 12 + 3 * kind;
+        begin += (int8_t)w[0];
+        end   += (int8_t)w[1];
+        dur   += (int8_t)w[2];
+    }
+    pattern = (uint8_t)(pattern - ((pattern >> 2) & 60));
+    int8_t delta = phrase_delta[pattern];
+    begin += delta;
+    end   += delta;
+    if (dur < -28) dur = -28;
+    if (dur > 36)  dur = 36;
+    int16_t len = (int16_t)(((int16_t)leaf[0] * (64 + dur) + 32) >> 6);
+    if (len < 8)   len = 8;
+    if (len > 240) len = 240;
+    leaf += 3;
+
+    uint16_t inc = (uint16_t)((KNOTS * 8192U) / (uint16_t)len);
+    uint16_t pos = (uint16_t)(inc >> 1);
+    uint8_t i;
+    for (i = 0; i < (uint8_t)len; ++i, pos = (uint16_t)(pos + inc)) {
+        int16_t target = (int16_t)(begin + ((int32_t)(end - begin) * i) / len);
+        if (target < 80)  target = 80;
+        if (target > 239) target = 239;
+        z_pitch_q4 = (int16_t)(z_pitch_q4 + (((target << 4) - z_pitch_q4 + 4) >> 3));
+        int16_t t = (int16_t)((pos >> 6) - 64);
+        if (t > (KNOTS - 1) * 128) t = (KNOTS - 1) * 128;
+        uint8_t index = (t < 0) ? 0 : (uint8_t)(t >> 7);
+        const uint8_t *a = leaf + index * 4;
+        const uint8_t *b = (t & 127) ? (a + 4) : a;
+        if (t < 0) {
+            b = a;
+            if (z_previous) a = z_previous;
+        }
+        z_sound(a, b, (uint8_t)(t & 127));
+    }
+    z_previous = leaf + 4 * (KNOTS - 1);
+}
+
+static uint8_t z_next_phone(uint8_t *finished) {
+    if (*finished || z_tok_pos >= z_tok_len) return Z_PAUSE;
+    uint8_t token = z_toks[z_tok_pos++];
+    if ((token & Z_MASK) > 36) { *finished = 1; return Z_PAUSE; }
+    if ((token & Z_MASK) == 0 || (token & Z_MASK) == 2) {
+        token = (uint8_t)(token + (((token & Z_MASK) == 0) ? 15 : 31));
+    }
+    return token;
+}
+
+static int synthesize_koyori_zero_x68k(const char *text, int upsample_2x, int stream_mode, int adpcm_mode, int g2p_mode) {
+    static char dic_sjis[1024];
+    static char g2p_utf8[1024];
+    int used_g2p = (g2p_mode > 0 || (g2p_mode == 0 && should_use_awa_g2p(text)));
+    if (used_g2p) {
+        int force_g2p = (g2p_mode > 0);
+        if (g_dic.loaded) {
+            int rep = dic_preprocess_sjis(text, dic_sjis, (int)sizeof(dic_sjis));
+            text = dic_sjis;
+            if (rep > 0) force_g2p = 1;
+        }
+        g2p_to_koyori_utf8(text, g2p_utf8, (int)sizeof(g2p_utf8), force_g2p);
+        text = g2p_utf8;
+    }
+    if (!z_parse_text(text)) {
+        if (g2p_mode == 0 && !used_g2p) {
+            g2p_to_koyori_utf8(text, g2p_utf8, (int)sizeof(g2p_utf8), 1);
+            if (z_parse_text(g2p_utf8)) goto z_parsed_ok;
+        }
+        printf("Error: unsupported character or too many phonemes.\n");
+        return -1;
+    }
+z_parsed_ok:
+    memset(z_ring, 0, sizeof(z_ring));
+    adpcm_init(&g_adpcm);
+    z_seed = 2081;
+    z_pitch_q4 = 154 * 16;
+    z_phase = 0;
+    z_previous = NULL;
+    z_cursor = 0;
+    z_samples = 0;
+    z_skip_lead = 1;
+    z_upsample_2x = upsample_2x;
+    z_decim_phase = 0;
+    z_decim_prev = 0;
+    z_stream_mode = stream_mode;
+    z_adpcm_mode = adpcm_mode;
+    z_adpcm_chunk_bytes = upsample_2x ? 256 : 128; /* ~32.7ms per DMA chunk */
+    g_stream_underruns = 0;
+    g_stream_start_cs = 0;
+
+#ifdef __m68k__
+    g_rs.nchunks = 0;
+    g_rs.started = 0;
+    g_rs.chunk_off = 0;
+    g_rs.chunk_frames = 0;
+    g_rs.preroll_chunks = 2;
+    g_rs.ts0 = _iocs_ontime();
+    if (stream_mode) _iocs_adpcmmod(0);
+#endif
+
+    uint8_t j, pending = 0, finished = 0;
+    for (j = 0; j < WINDOW; ++j) z_context[j] = Z_PAUSE;
+    for (j = WINDOW; j <= 2 * WINDOW; ++j) {
+        z_context[j] = z_next_phone(&finished);
+        if (!finished) pending++;
+    }
+    while (pending) {
+        z_speak_phone();
+        for (j = 0; j < 2 * WINDOW; ++j) z_context[j] = z_context[j + 1];
+        z_context[2 * WINDOW] = z_next_phone(&finished);
+        if (finished) pending--;
+    }
+    for (j = 0; j < 2 * VR + 1; ++j) z_emit_sample();
+    adpcm_flush(&g_adpcm);
+
+#ifdef __m68k__
+    if (stream_mode) {
+        uint32_t clen = g_adpcm.out_bytes - g_rs.chunk_off;
+        if (clen > 0 && g_rs.nchunks < 256) {
+            int nc = g_rs.nchunks;
+            g_rs.chain[nc].addr = g_adpcm.buf + g_rs.chunk_off;
+            g_rs.chain[nc].len  = (unsigned short)clen;
+            g_rs.chain[nc].next = NULL;
+            if (nc > 0) g_rs.chain[nc - 1].next = &g_rs.chain[nc];
+            __asm__ __volatile__ ("" ::: "memory");
+            if (!g_rs.started) {
+                struct iocs_time ts1 = _iocs_ontime();
+                g_stream_start_cs = ts1.sec - g_rs.ts0.sec;
+                if (g_stream_start_cs < 0) g_stream_start_cs += 8640000;
+                _iocs_adpcmlot(&g_rs.chain[0], adpcm_mode);
+                g_rs.started = 1;
+            } else if (_iocs_adpcmsns() == 0) {
+                g_stream_underruns++;
+                _iocs_adpcmlot(&g_rs.chain[nc], adpcm_mode);
+            }
+            g_rs.nchunks = nc + 1;
+        }
+        if (g_rs.started) {
+            while (_iocs_adpcmsns() != 0) {}
+        }
+    }
+#endif
+    /* Return equivalent 16ms frame count (256 samples @ 16kHz = 16ms) for unified stats */
+    return (int)((z_samples + 128U) >> 8);
+}
+
+#endif /* KOYORI_ZERO_H */
