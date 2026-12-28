@@ -56,12 +56,12 @@ static void adpcm_flush(AdpcmEnc *e) {
     }
 }
 
-/* Inline single-sample OKI MSM6258V ADPCM encode step using register locals */
-#define ADPCM_ENCODE_NIBBLE(s_val, est_v, sidx_v, code_out) do { \
-    int16_t _diff = ((s_val) >> 4) - (est_v); \
+/* Inline single-sample OKI MSM6258V ADPCM encode step taking 12-bit sample in [-2048..2047] */
+#define ADPCM_ENCODE_NIBBLE12(s12_val, est_v, sidx_v, step_tbl, diff_tbl, code_out) do { \
+    int16_t _diff = (s12_val) - (est_v); \
     uint8_t _code = 0; \
     if (_diff < 0) { _code = 8; _diff = (int16_t)(-_diff); } \
-    int16_t _step = ADPCM_STEP[(sidx_v)]; \
+    int16_t _step = (step_tbl)[(sidx_v)]; \
     int16_t _delta = _step >> 3; \
     if (_diff >= _step) { _code |= 4; _diff = (int16_t)(_diff - _step); _delta = (int16_t)(_delta + _step); } \
     _step >>= 1; \
@@ -71,7 +71,7 @@ static void adpcm_flush(AdpcmEnc *e) {
     if (_code & 8) (est_v) = (int16_t)((est_v) - _delta); else (est_v) = (int16_t)((est_v) + _delta); \
     if ((est_v) > 2047) (est_v) = 2047; \
     else if ((est_v) < -2048) (est_v) = -2048; \
-    (sidx_v) = (int8_t)((sidx_v) + ADPCM_DIFF[_code & 7]); \
+    (sidx_v) = (int8_t)((sidx_v) + (diff_tbl)[_code & 7]); \
     if ((sidx_v) < 0) (sidx_v) = 0; \
     else if ((sidx_v) > 48) (sidx_v) = 48; \
     (code_out) = _code; \
@@ -102,7 +102,7 @@ static uint16_t pitchPhase, rng;
 static uint8_t  maxLevel;
 
 /* Pre-shifted byte-offset weight tables + 32 KB MUL_4B[1024][16] LUT (zero MULS.W!) */
-static uint8_t WW_OFF[288];
+static uint8_t WW_B6[16 * 16]; /* WW[0..14] (+ 1 zero row) packed as [6x16], [6x16], [4x16] */
 static uint8_t WR_B6[16 * 16]; /* 3 blocks: [6x16], [6x16], [4x16] */
 static uint8_t WO_B6[16 * 24]; /* 4 blocks: [6x16] x 4 */
 static uint8_t EMB_OFF[560];
@@ -112,8 +112,14 @@ static int g_tables_inited = 0;
 static void init_weight_offsets(void) {
     int i, j, b, x, w;
     if (g_tables_inited) return;
-    for (i = 0; i < 288; i++) WW_OFF[i]  = (uint8_t)((WW[i]  + 8) << 1);
     for (i = 0; i < 560; i++) EMB_OFF[i] = (uint8_t)((EMB[i] + 8) << 1);
+    /* Pack WW[0..14] (15x16, padded to 16x16 with zero row) into [6x16], [6x16], [4x16] */
+    {
+        uint8_t *p = WW_B6;
+        for (j = 0; j < 16; j++) for (i = 0; i < 6; i++)   *p++ = (uint8_t)(((j < 15 ? WW[j * 16 + i] : 0) + 8) << 1);
+        for (j = 0; j < 16; j++) for (i = 6; i < 12; i++)  *p++ = (uint8_t)(((j < 15 ? WW[j * 16 + i] : 0) + 8) << 1);
+        for (j = 0; j < 16; j++) for (i = 12; i < 16; i++) *p++ = (uint8_t)(((j < 15 ? WW[j * 16 + i] : 0) + 8) << 1);
+    }
     /* Pack WR (16x16) into [6x16], [6x16], [4x16] for register-resident matvec */
     {
         uint8_t *p = WR_B6;
@@ -370,21 +376,24 @@ static void net(uint8_t i, uint8_t pos) {
     const uint8_t pl = phoneAt((uint8_t)(i - 1)), pm = ph[i], pr = phoneAt((uint8_t)(i + 1));
     const int8_t *el = embed(pl), *er = embed(pr);
     const uint8_t *el_o = embed_off(pl), *em_o = embed_off(pm), *er_o = embed_off(pr);
-    int16_t u[16];
+    int16_t u[16], x0[16];
     uint8_t j, pass;
 
     memcpy(acc, sacc, sizeof sacc);
     int16_t kl = TKL[pos], kr = TKL[rev];
-    const uint8_t *wo = WW_OFF;
-    for (j = 0; j < 6; j++, wo += 16) macCol_off(acc, wo, (int16_t)((int16_t)(kl * (int16_t)el[j]) >> 4), 16);
-    for (j = 0; j < 6; j++, wo += 16) macCol_off(acc, wo, (int16_t)((int16_t)(kr * (int16_t)er[j]) >> 4), 16);
+    const int16_t phase = (int16_t)(2 * (int16_t)pos - 63);
+    for (j = 0; j < 6; j++) x0[j]     = (int16_t)((int16_t)(kl * (int16_t)el[j]) >> 4);
+    for (j = 0; j < 6; j++) x0[6 + j] = (int16_t)((int16_t)(kr * (int16_t)er[j]) >> 4);
+    x0[12] = (int16_t)(phase * 2);
+    x0[13] = TL[pos];
+    x0[14] = TL[rev];
+    x0[15] = 0;
+    matvec_b6_16(acc,      WW_B6,       x0);
+    matvec_b6_16(acc + 6,  WW_B6 + 96,  x0);
+    matvec_b4_16(acc + 12, WW_B6 + 192, x0);
     macCol_off(acc, el_o, TAL[pos], 16);
     macCol_off(acc, er_o, TAL[rev], 16);
     macCol_off(acc, em_o, TA0[pos], 16);
-    const int16_t phase = (int16_t)(2 * (int16_t)pos - 63);
-    macCol_off(acc, wo, (int16_t)(phase * 2), 16);
-    macCol_off(acc, wo + 16, TL[pos], 16);
-    macCol_off(acc, wo + 32, TL[rev], 16);
     for (j = 0; j < 16; j++) u[j] = tanhLookup(TANH1, acc[j]);
     for (pass = 0; pass < 4; pass++) {
         load16(acc, CC, 16);
@@ -848,7 +857,7 @@ static int parse_text(const char *text) {
 /* ==========================================================================
  * Synthesis -> ADPCM Buffer
  * ========================================================================== */
-static int16_t g_prev_pcm = 0;
+static int16_t g_prev_s12 = 0;
 
 static void emit_ring_samples(uint8_t start_idx, int count, int upsample_2x) {
     int16_t est = g_adpcm.est;
@@ -857,35 +866,36 @@ static void emit_ring_samples(uint8_t start_idx, int count, int upsample_2x) {
     uint8_t cur_byte = g_adpcm.cur_byte;
     uint32_t out_bytes = g_adpcm.out_bytes;
     uint8_t *dst = g_adpcm.buf + out_bytes;
-    int16_t prev = g_prev_pcm;
+    const int16_t *step_tbl = ADPCM_STEP;
+    const int8_t  *diff_tbl = ADPCM_DIFF;
+    int16_t prev = g_prev_s12;
+    int16_t *rp = ring + start_idx;
     int i;
 
     if (upsample_2x) {
-        /* 2x upsample emits 2 nibbles = 1 full byte per input sample (zero nibble_hi branch!) */
-        for (i = 0; i < count; i++) {
-            uint8_t pos = (uint8_t)(start_idx + i);
-            int32_t v = ring[pos];
-            ring[pos] = 0;
-            int16_t s = sat16(v << 4);
-            int16_t mid = (int16_t)(((int32_t)prev + (int32_t)s) >> 1);
-            prev = s;
-            if (out_bytes < ADPCM_BUF_SIZE) {
-                uint8_t c0, c1;
-                ADPCM_ENCODE_NIBBLE(mid, est, sidx, c0);
-                ADPCM_ENCODE_NIBBLE(s,   est, sidx, c1);
-                *dst++ = (uint8_t)(c0 | (c1 << 4));
-                out_bytes++;
-            }
+        int max_n = (int)(ADPCM_BUF_SIZE - out_bytes);
+        int n = count < max_n ? count : max_n;
+        for (i = 0; i < n; i++) {
+            int16_t v = *rp;
+            *rp++ = 0;
+            if (v > 2047) v = 2047; else if (v < -2048) v = -2048;
+            int16_t mid = (int16_t)((prev + v) >> 1);
+            prev = v;
+            uint8_t c0, c1;
+            ADPCM_ENCODE_NIBBLE12(mid, est, sidx, step_tbl, diff_tbl, c0);
+            ADPCM_ENCODE_NIBBLE12(v,   est, sidx, step_tbl, diff_tbl, c1);
+            *dst++ = (uint8_t)(c0 | (c1 << 4));
         }
+        out_bytes += (uint32_t)n;
+        for (; i < count; i++) *rp++ = 0;
     } else {
         for (i = 0; i < count; i++) {
-            uint8_t pos = (uint8_t)(start_idx + i);
-            int32_t v = ring[pos];
-            ring[pos] = 0;
-            int16_t s = sat16(v << 4);
+            int16_t v = *rp;
+            *rp++ = 0;
+            if (v > 2047) v = 2047; else if (v < -2048) v = -2048;
             if (out_bytes < ADPCM_BUF_SIZE) {
                 uint8_t c;
-                ADPCM_ENCODE_NIBBLE(s, est, sidx, c);
+                ADPCM_ENCODE_NIBBLE12(v, est, sidx, step_tbl, diff_tbl, c);
                 if (!nibble_hi) {
                     cur_byte = c;
                     nibble_hi = 1;
@@ -897,7 +907,7 @@ static void emit_ring_samples(uint8_t start_idx, int count, int upsample_2x) {
             }
         }
     }
-    g_prev_pcm = prev;
+    g_prev_s12 = prev;
     g_adpcm.est = est;
     g_adpcm.step_idx = sidx;
     g_adpcm.nibble_hi = nibble_hi;
@@ -908,7 +918,71 @@ static void emit_ring_samples(uint8_t start_idx, int count, int upsample_2x) {
 static int g_stream_underruns = 0;
 static int g_stream_start_cs = 0;
 
-static int synthesize_koyori_x68k(const char *text, int upsample_2x, int stream_mode, int adpcm_mode) {
+/* Helper to render one frame from current acc[] into ring + optional DMA stream chunk */
+typedef struct {
+    uint16_t start;
+    int frames;
+    int upsample_2x;
+    int stream_mode;
+    int adpcm_mode;
+#ifdef __m68k__
+    struct iocs_chain2 chain[256];
+    int nchunks;
+    int started;
+    uint32_t chunk_off;
+    int chunk_frames;
+    int preroll_chunks;
+    struct iocs_time ts0;
+#endif
+} RenderState;
+
+static RenderState g_rs;
+
+static void render_one_frame(void) {
+    spectrum();
+    maxLevel = 0;
+    int v = response(specV, respV, 1);
+    int u = response(specU, respU, 2);
+    if (g_rs.frames > 0) {
+        emit_ring_samples((uint8_t)(g_rs.start - 128), 128, g_rs.upsample_2x);
+#ifdef __m68k__
+        if (g_rs.stream_mode) {
+            g_rs.chunk_frames++;
+            if (g_rs.chunk_frames >= 8 && g_rs.nchunks < 255) {
+                uint32_t clen = g_adpcm.out_bytes - g_rs.chunk_off;
+                if (clen > 0) {
+                    int nc = g_rs.nchunks;
+                    g_rs.chain[nc].addr = g_adpcm.buf + g_rs.chunk_off;
+                    g_rs.chain[nc].len  = (unsigned short)clen;
+                    g_rs.chain[nc].next = NULL;
+                    if (nc > 0) g_rs.chain[nc - 1].next = &g_rs.chain[nc];
+                    __asm__ __volatile__ ("" ::: "memory");
+                    if (!g_rs.started) {
+                        if (nc + 1 >= g_rs.preroll_chunks) {
+                            struct iocs_time ts1 = _iocs_ontime();
+                            g_stream_start_cs = ts1.sec - g_rs.ts0.sec;
+                            if (g_stream_start_cs < 0) g_stream_start_cs += 8640000;
+                            _iocs_adpcmlot(&g_rs.chain[0], g_rs.adpcm_mode);
+                            g_rs.started = 1;
+                        }
+                    } else if (_iocs_adpcmsns() == 0) {
+                        g_stream_underruns++;
+                        _iocs_adpcmlot(&g_rs.chain[nc], g_rs.adpcm_mode);
+                    }
+                    g_rs.nchunks = nc + 1;
+                    g_rs.chunk_off = g_adpcm.out_bytes;
+                }
+                g_rs.chunk_frames = 0;
+            }
+        }
+#endif
+    }
+    overlapAdd((uint8_t)g_rs.start, v, u);
+    g_rs.start = (uint16_t)(g_rs.start + 128);
+    g_rs.frames++;
+}
+
+static int synthesize_koyori_x68k(const char *text, int upsample_2x, int stream_mode, int adpcm_mode, int half_mode) {
     init_weight_offsets();
     if (!parse_text(text)) {
         printf("Error: unsupported character or too many phonemes.\n");
@@ -918,31 +992,31 @@ static int synthesize_koyori_x68k(const char *text, int upsample_2x, int stream_
 
     memset(ring, 0, sizeof ring);
     adpcm_init(&g_adpcm);
-    g_prev_pcm = 0;
+    g_prev_s12 = 0;
     f0s = 0;
     pitchPhase = 0;
     rng = 0xACE1;
     g_stream_underruns = 0;
     g_stream_start_cs = 0;
 
+    g_rs.start = 0;
+    g_rs.frames = 0;
+    g_rs.upsample_2x = upsample_2x;
+    g_rs.stream_mode = stream_mode;
+    g_rs.adpcm_mode = adpcm_mode;
 #ifdef __m68k__
-    /* Hardware Linked-Array-Chain DMA (_iocs_adpcmlot) streaming state */
-    static struct iocs_chain2 s_chain[256];
-    int s_nchunks = 0;
-    int s_started = 0;
-    uint32_t s_chunk_off = 0;
-    int s_chunk_frames = 0;
-    const int CHUNK_FRAMES = 8;  /* 8 frames = 128 ms per DMA chunk */
-    const int PREROLL_CHUNKS = 2; /* 256 ms pre-roll before starting DMA */
-    struct iocs_time ts0 = _iocs_ontime();
+    g_rs.nchunks = 0;
+    g_rs.started = 0;
+    g_rs.chunk_off = 0;
+    g_rs.chunk_frames = 0;
+    g_rs.preroll_chunks = (upsample_2x && !half_mode) ? 3 : 2;
+    g_rs.ts0 = _iocs_ontime();
     if (stream_mode) _iocs_adpcmmod(0);
-#else
-    (void)stream_mode; (void)adpcm_mode;
 #endif
 
-    uint16_t start = 0;
     uint8_t idx = 0, hop = 1, dur = 0;
-    int frames = 0;
+    int16_t acc_prev[24], acc_cur[24];
+    int step_cnt = 0, has_pending = 0;
 
     for (;;) {
         while (hop >= dur) {
@@ -954,84 +1028,67 @@ static int synthesize_koyori_x68k(const char *text, int upsample_2x, int stream_
             net(idx, 32);
             dur = DURT[(acc[0] >> 7) + 256];
         }
-        net(idx, (uint8_t)(((uint16_t)hop * 64 + 32) / dur));
-        spectrum();
-        maxLevel = 0;
-        int v = response(specV, respV, 1);
-        int u = response(specU, respU, 2);
-        /* Drain the previous 128-sample half once its overlap tail (57 samples) is complete */
-        if (frames > 0) {
-            emit_ring_samples((uint8_t)(start - 128), 128, upsample_2x);
-#ifdef __m68k__
-            if (stream_mode) {
-                s_chunk_frames++;
-                if (s_chunk_frames >= CHUNK_FRAMES && s_nchunks < 255) {
-                    uint32_t clen = g_adpcm.out_bytes - s_chunk_off;
-                    if (clen > 0) {
-                        s_chain[s_nchunks].addr = g_adpcm.buf + s_chunk_off;
-                        s_chain[s_nchunks].len  = (unsigned short)clen;
-                        s_chain[s_nchunks].next = NULL;
-                        if (s_nchunks > 0) {
-                            s_chain[s_nchunks - 1].next = &s_chain[s_nchunks];
-                        }
-                        if (!s_started) {
-                            if (s_nchunks + 1 >= PREROLL_CHUNKS) {
-                                struct iocs_time ts1 = _iocs_ontime();
-                                g_stream_start_cs = ts1.sec - ts0.sec;
-                                if (g_stream_start_cs < 0) g_stream_start_cs += 8640000;
-                                _iocs_adpcmlot(&s_chain[0], adpcm_mode);
-                                s_started = 1;
-                            }
-                        } else if (_iocs_adpcmsns() == 0) {
-                            /* DMA drained before link; resume from this chunk */
-                            g_stream_underruns++;
-                            _iocs_adpcmlot(&s_chain[s_nchunks], adpcm_mode);
-                        }
-                        s_nchunks++;
-                        s_chunk_off = g_adpcm.out_bytes;
-                    }
-                    s_chunk_frames = 0;
+        if (!half_mode) {
+            net(idx, (uint8_t)(((uint16_t)hop * 64 + 32) / dur));
+            render_one_frame();
+        } else {
+            if ((step_cnt & 1) == 0) {
+                net(idx, (uint8_t)(((uint16_t)hop * 64 + 32) / dur));
+                memcpy(acc_cur, acc, sizeof acc_cur);
+                if (has_pending) {
+                    int k;
+                    for (k = 0; k < 24; k++) acc[k] = (int16_t)((acc_prev[k] + acc_cur[k]) >> 1);
+                    render_one_frame();
+                    has_pending = 0;
                 }
+                memcpy(acc, acc_cur, sizeof acc_cur);
+                render_one_frame();
+                memcpy(acc_prev, acc_cur, sizeof acc_prev);
+            } else {
+                has_pending = 1;
             }
-#endif
+            step_cnt++;
         }
-        overlapAdd((uint8_t)start, v, u);
-        start = (uint16_t)(start + 128);
         hop = (uint8_t)(hop + 3);
-        frames++;
     }
 done:
-    if (frames > 0) {
-        emit_ring_samples((uint8_t)(start - 128), 128, upsample_2x);
-        emit_ring_samples((uint8_t)start, 57, upsample_2x);
+    if (half_mode && has_pending) {
+        memcpy(acc, acc_prev, sizeof acc_prev);
+        render_one_frame();
+    }
+    if (g_rs.frames > 0) {
+        emit_ring_samples((uint8_t)(g_rs.start - 128), 128, upsample_2x);
+        emit_ring_samples((uint8_t)g_rs.start, 57, upsample_2x);
     }
     adpcm_flush(&g_adpcm);
 #ifdef __m68k__
     if (stream_mode) {
-        uint32_t clen = g_adpcm.out_bytes - s_chunk_off;
-        if (clen > 0 && s_nchunks < 256) {
-            s_chain[s_nchunks].addr = g_adpcm.buf + s_chunk_off;
-            s_chain[s_nchunks].len  = (unsigned short)clen;
-            s_chain[s_nchunks].next = NULL;
-            if (s_nchunks > 0) s_chain[s_nchunks - 1].next = &s_chain[s_nchunks];
-            if (!s_started) {
+        uint32_t clen = g_adpcm.out_bytes - g_rs.chunk_off;
+        if (clen > 0 && g_rs.nchunks < 256) {
+            int nc = g_rs.nchunks;
+            g_rs.chain[nc].addr = g_adpcm.buf + g_rs.chunk_off;
+            g_rs.chain[nc].len  = (unsigned short)clen;
+            g_rs.chain[nc].next = NULL;
+            if (nc > 0) g_rs.chain[nc - 1].next = &g_rs.chain[nc];
+            __asm__ __volatile__ ("" ::: "memory");
+            if (!g_rs.started) {
                 struct iocs_time ts1 = _iocs_ontime();
-                g_stream_start_cs = ts1.sec - ts0.sec;
+                g_stream_start_cs = ts1.sec - g_rs.ts0.sec;
                 if (g_stream_start_cs < 0) g_stream_start_cs += 8640000;
-                _iocs_adpcmlot(&s_chain[0], adpcm_mode);
-                s_started = 1;
+                _iocs_adpcmlot(&g_rs.chain[0], adpcm_mode);
+                g_rs.started = 1;
             } else if (_iocs_adpcmsns() == 0) {
                 g_stream_underruns++;
-                _iocs_adpcmlot(&s_chain[s_nchunks], adpcm_mode);
+                _iocs_adpcmlot(&g_rs.chain[nc], adpcm_mode);
             }
-            s_nchunks++;
+            g_rs.nchunks = nc + 1;
         }
-        if (s_started) {
+        if (g_rs.started) {
             while (_iocs_adpcmsns() != 0) {}
         }
     }
 #endif
-    return frames;
+    return g_rs.frames;
 }
 
 /* Default SJIS phrase: "こんにちわ、こより ぴ^こです。" */
@@ -1042,10 +1099,11 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Pico for X68000 v1.3.0 (996B neural TTS, 6-wide ASM + DMA stream)\n");
+    printf("Koyori-TTS Pico for X68000 v1.4.0 (996B neural TTS, 6-wide ASM + DMA stream)\n");
     printf("Usage: koyori68k.x [options] [kana/romaji text]\n");
     printf("Options:\n");
     printf("  -stream   Real-time streaming playback via Linked-Chain ADPCM DMA\n");
+    printf("  -half     MSX-style every-other-frame NN inference + interpolation (faster!)\n");
     printf("  -15k      Output 15.625 kHz ADPCM (2x midpoint-interpolated, default)\n");
     printf("  -7k       Output 7.8125 kHz ADPCM (native 1:1, half buffer)\n");
     printf("  -help     Show this help message\n");
@@ -1054,8 +1112,8 @@ static void print_help(void) {
     printf("  Use '^' for accent nucleus and space for accent phrase boundary.\n");
     printf("Examples:\n");
     printf("  koyori68k.x -stream -7k\n");
-    printf("  koyori68k.x -stream \"konnichiwa, koyori pi^ko desu.\"\n");
-    printf("  koyori68k.x -7k \"ohayou gozaimasu.\"\n");
+    printf("  koyori68k.x -stream -half\n");
+    printf("  koyori68k.x -half -7k \"konnichiwa, koyori pi^ko desu.\"\n");
 }
 
 int main(int argc, char **argv) {
@@ -1064,6 +1122,7 @@ int main(int argc, char **argv) {
     int sr = 15625;
     int adpcm_mode = 0x0403;
     int stream_mode = 0;
+    int half_mode = 0;
     int i;
 
     for (i = 1; i < argc; i++) {
@@ -1081,17 +1140,19 @@ int main(int argc, char **argv) {
             adpcm_mode = 0x0403;
         } else if (strcmp(argv[i], "-stream") == 0 || strcmp(argv[i], "-rt") == 0) {
             stream_mode = 1;
+        } else if (strcmp(argv[i], "-half") == 0 || strcmp(argv[i], "-fast") == 0) {
+            half_mode = 1;
         } else {
             text = argv[i];
         }
     }
 
-    printf("Koyori-TTS Pico for X68000 v1.3.0 (%d Hz ADPCM%s)\n",
-           sr, stream_mode ? ", DMA stream" : "");
+    printf("Koyori-TTS Pico for X68000 v1.4.0 (%d Hz ADPCM%s%s)\n",
+           sr, half_mode ? ", half-NN" : "", stream_mode ? ", DMA stream" : "");
     init_weight_offsets();
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();
-    int frames = synthesize_koyori_x68k(text, upsample_2x, stream_mode, adpcm_mode);
+    int frames = synthesize_koyori_x68k(text, upsample_2x, stream_mode, adpcm_mode, half_mode);
     struct iocs_time t1 = _iocs_ontime();
     if (frames <= 0) return 1;
     int elapsed_cs = t1.sec - t0.sec;
@@ -1116,7 +1177,7 @@ int main(int argc, char **argv) {
     }
     printf("Finished.\n");
 #else
-    int frames = synthesize_koyori_x68k(text, upsample_2x, stream_mode, adpcm_mode);
+    int frames = synthesize_koyori_x68k(text, upsample_2x, stream_mode, adpcm_mode, half_mode);
     if (frames <= 0) return 1;
     printf("Synthesized %d frames (%lu ADPCM bytes)\n", frames, (unsigned long)g_adpcm.out_bytes);
     FILE *fp = fopen("out_koyori_x68k.pcm", "wb");
