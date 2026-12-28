@@ -2,11 +2,11 @@
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $TC = Join-Path $Root "toolchains\m68k-xelf"
-if (-not (Test-Path $TC)) {
-    $TC = Join-Path (Split-Path -Parent $Root) "kome-tts-retro\toolchains\m68k-xelf"
+if (-not (Test-Path $TC) -and $env:M68K_XELF_DIR) {
+    $TC = $env:M68K_XELF_DIR
 }
 if (-not (Test-Path $TC)) {
-    throw "m68k-xelf toolchain not found at $TC"
+    throw "m68k-xelf toolchain not found at $TC (place elf2x68k in toolchains\m68k-xelf or set M68K_XELF_DIR)"
 }
 $GCC = Join-Path $TC "bin\m68k-xelf-gcc.exe"
 $LD  = Join-Path $TC "bin\m68k-xelf-ld.bfd.exe"
