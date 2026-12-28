@@ -905,7 +905,10 @@ static void emit_ring_samples(uint8_t start_idx, int count, int upsample_2x) {
     g_adpcm.out_bytes = out_bytes;
 }
 
-static int synthesize_koyori_x68k(const char *text, int upsample_2x) {
+static int g_stream_underruns = 0;
+static int g_stream_start_cs = 0;
+
+static int synthesize_koyori_x68k(const char *text, int upsample_2x, int stream_mode, int adpcm_mode) {
     init_weight_offsets();
     if (!parse_text(text)) {
         printf("Error: unsupported character or too many phonemes.\n");
@@ -919,6 +922,23 @@ static int synthesize_koyori_x68k(const char *text, int upsample_2x) {
     f0s = 0;
     pitchPhase = 0;
     rng = 0xACE1;
+    g_stream_underruns = 0;
+    g_stream_start_cs = 0;
+
+#ifdef __m68k__
+    /* Hardware Linked-Array-Chain DMA (_iocs_adpcmlot) streaming state */
+    static struct iocs_chain2 s_chain[256];
+    int s_nchunks = 0;
+    int s_started = 0;
+    uint32_t s_chunk_off = 0;
+    int s_chunk_frames = 0;
+    const int CHUNK_FRAMES = 8;  /* 8 frames = 128 ms per DMA chunk */
+    const int PREROLL_CHUNKS = 2; /* 256 ms pre-roll before starting DMA */
+    struct iocs_time ts0 = _iocs_ontime();
+    if (stream_mode) _iocs_adpcmmod(0);
+#else
+    (void)stream_mode; (void)adpcm_mode;
+#endif
 
     uint16_t start = 0;
     uint8_t idx = 0, hop = 1, dur = 0;
@@ -942,6 +962,38 @@ static int synthesize_koyori_x68k(const char *text, int upsample_2x) {
         /* Drain the previous 128-sample half once its overlap tail (57 samples) is complete */
         if (frames > 0) {
             emit_ring_samples((uint8_t)(start - 128), 128, upsample_2x);
+#ifdef __m68k__
+            if (stream_mode) {
+                s_chunk_frames++;
+                if (s_chunk_frames >= CHUNK_FRAMES && s_nchunks < 255) {
+                    uint32_t clen = g_adpcm.out_bytes - s_chunk_off;
+                    if (clen > 0) {
+                        s_chain[s_nchunks].addr = g_adpcm.buf + s_chunk_off;
+                        s_chain[s_nchunks].len  = (unsigned short)clen;
+                        s_chain[s_nchunks].next = NULL;
+                        if (s_nchunks > 0) {
+                            s_chain[s_nchunks - 1].next = &s_chain[s_nchunks];
+                        }
+                        if (!s_started) {
+                            if (s_nchunks + 1 >= PREROLL_CHUNKS) {
+                                struct iocs_time ts1 = _iocs_ontime();
+                                g_stream_start_cs = ts1.sec - ts0.sec;
+                                if (g_stream_start_cs < 0) g_stream_start_cs += 8640000;
+                                _iocs_adpcmlot(&s_chain[0], adpcm_mode);
+                                s_started = 1;
+                            }
+                        } else if (_iocs_adpcmsns() == 0) {
+                            /* DMA drained before link; resume from this chunk */
+                            g_stream_underruns++;
+                            _iocs_adpcmlot(&s_chain[s_nchunks], adpcm_mode);
+                        }
+                        s_nchunks++;
+                        s_chunk_off = g_adpcm.out_bytes;
+                    }
+                    s_chunk_frames = 0;
+                }
+            }
+#endif
         }
         overlapAdd((uint8_t)start, v, u);
         start = (uint16_t)(start + 128);
@@ -954,6 +1006,31 @@ done:
         emit_ring_samples((uint8_t)start, 57, upsample_2x);
     }
     adpcm_flush(&g_adpcm);
+#ifdef __m68k__
+    if (stream_mode) {
+        uint32_t clen = g_adpcm.out_bytes - s_chunk_off;
+        if (clen > 0 && s_nchunks < 256) {
+            s_chain[s_nchunks].addr = g_adpcm.buf + s_chunk_off;
+            s_chain[s_nchunks].len  = (unsigned short)clen;
+            s_chain[s_nchunks].next = NULL;
+            if (s_nchunks > 0) s_chain[s_nchunks - 1].next = &s_chain[s_nchunks];
+            if (!s_started) {
+                struct iocs_time ts1 = _iocs_ontime();
+                g_stream_start_cs = ts1.sec - ts0.sec;
+                if (g_stream_start_cs < 0) g_stream_start_cs += 8640000;
+                _iocs_adpcmlot(&s_chain[0], adpcm_mode);
+                s_started = 1;
+            } else if (_iocs_adpcmsns() == 0) {
+                g_stream_underruns++;
+                _iocs_adpcmlot(&s_chain[s_nchunks], adpcm_mode);
+            }
+            s_nchunks++;
+        }
+        if (s_started) {
+            while (_iocs_adpcmsns() != 0) {}
+        }
+    }
+#endif
     return frames;
 }
 
@@ -965,9 +1042,10 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Pico for X68000 v1.2.0 (996B neural TTS, 6-wide reg-ASM + 32KB LUT)\n");
+    printf("Koyori-TTS Pico for X68000 v1.3.0 (996B neural TTS, 6-wide ASM + DMA stream)\n");
     printf("Usage: koyori68k.x [options] [kana/romaji text]\n");
     printf("Options:\n");
+    printf("  -stream   Real-time streaming playback via Linked-Chain ADPCM DMA\n");
     printf("  -15k      Output 15.625 kHz ADPCM (2x midpoint-interpolated, default)\n");
     printf("  -7k       Output 7.8125 kHz ADPCM (native 1:1, half buffer)\n");
     printf("  -help     Show this help message\n");
@@ -975,8 +1053,8 @@ static void print_help(void) {
     printf("  Accepts Shift-JIS hiragana/katakana, UTF-8 kana, or Romaji.\n");
     printf("  Use '^' for accent nucleus and space for accent phrase boundary.\n");
     printf("Examples:\n");
-    printf("  koyori68k.x\n");
-    printf("  koyori68k.x \"konnichiwa, koyori pi^ko desu.\"\n");
+    printf("  koyori68k.x -stream -7k\n");
+    printf("  koyori68k.x -stream \"konnichiwa, koyori pi^ko desu.\"\n");
     printf("  koyori68k.x -7k \"ohayou gozaimasu.\"\n");
 }
 
@@ -985,6 +1063,7 @@ int main(int argc, char **argv) {
     int upsample_2x = 1;
     int sr = 15625;
     int adpcm_mode = 0x0403;
+    int stream_mode = 0;
     int i;
 
     for (i = 1; i < argc; i++) {
@@ -1000,34 +1079,44 @@ int main(int argc, char **argv) {
             upsample_2x = 1;
             sr = 15625;
             adpcm_mode = 0x0403;
+        } else if (strcmp(argv[i], "-stream") == 0 || strcmp(argv[i], "-rt") == 0) {
+            stream_mode = 1;
         } else {
             text = argv[i];
         }
     }
 
-    printf("Koyori-TTS Pico for X68000 v1.2.0 (%d Hz ADPCM)\n", sr);
+    printf("Koyori-TTS Pico for X68000 v1.3.0 (%d Hz ADPCM%s)\n",
+           sr, stream_mode ? ", DMA stream" : "");
     init_weight_offsets();
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();
-    int frames = synthesize_koyori_x68k(text, upsample_2x);
+    int frames = synthesize_koyori_x68k(text, upsample_2x, stream_mode, adpcm_mode);
     struct iocs_time t1 = _iocs_ontime();
     if (frames <= 0) return 1;
     int elapsed_cs = t1.sec - t0.sec;
     if (elapsed_cs < 0) elapsed_cs += 8640000;
     int audio_cs = (int)(((int32_t)frames * 160L) / 100L); /* 16ms/frame */
-    int rtf_x100 = (audio_cs > 0) ? (int)(((int32_t)elapsed_cs * 100L) / audio_cs) : 0;
-    printf("Synthesized %d frames (%d.%02ds audio, %lu ADPCM bytes)\n",
-           frames, audio_cs / 100, audio_cs % 100, (unsigned long)g_adpcm.out_bytes);
-    printf("Synthesis time: %d.%02d sec (RTF %d.%02dx)\n",
-           elapsed_cs / 100, elapsed_cs % 100, rtf_x100 / 100, rtf_x100 % 100);
-    printf("Playing ADPCM (%d Hz)...\n", sr);
-    _iocs_adpcmmod(0);
-    _iocs_adpcmout(g_adpcm.buf, adpcm_mode, (int)g_adpcm.out_bytes);
-    while (_iocs_adpcmsns() != 0) {}
+    if (stream_mode) {
+        printf("Streamed %d frames (%d.%02ds audio, %lu ADPCM bytes)\n",
+               frames, audio_cs / 100, audio_cs % 100, (unsigned long)g_adpcm.out_bytes);
+        printf("Start latency: %d.%02ds, Total: %d.%02ds, Underruns: %d\n",
+               g_stream_start_cs / 100, g_stream_start_cs % 100,
+               elapsed_cs / 100, elapsed_cs % 100, g_stream_underruns);
+    } else {
+        int rtf_x100 = (audio_cs > 0) ? (int)(((int32_t)elapsed_cs * 100L) / audio_cs) : 0;
+        printf("Synthesized %d frames (%d.%02ds audio, %lu ADPCM bytes)\n",
+               frames, audio_cs / 100, audio_cs % 100, (unsigned long)g_adpcm.out_bytes);
+        printf("Synthesis time: %d.%02d sec (RTF %d.%02dx)\n",
+               elapsed_cs / 100, elapsed_cs % 100, rtf_x100 / 100, rtf_x100 % 100);
+        printf("Playing ADPCM (%d Hz)...\n", sr);
+        _iocs_adpcmmod(0);
+        _iocs_adpcmout(g_adpcm.buf, adpcm_mode, (int)g_adpcm.out_bytes);
+        while (_iocs_adpcmsns() != 0) {}
+    }
     printf("Finished.\n");
 #else
-    (void)adpcm_mode;
-    int frames = synthesize_koyori_x68k(text, upsample_2x);
+    int frames = synthesize_koyori_x68k(text, upsample_2x, stream_mode, adpcm_mode);
     if (frames <= 0) return 1;
     printf("Synthesized %d frames (%lu ADPCM bytes)\n", frames, (unsigned long)g_adpcm.out_bytes);
     FILE *fp = fopen("out_koyori_x68k.pcm", "wb");
