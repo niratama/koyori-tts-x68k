@@ -107,12 +107,20 @@ static uint8_t WR_B6[16 * 16]; /* 3 blocks: [6x16], [6x16], [4x16] */
 static uint8_t WO_B6[16 * 24]; /* 4 blocks: [6x16] x 4 */
 static uint8_t EMB_OFF[560];
 static int16_t MUL_4B[1024][16]; /* MUL_4B[x + 512][w + 8] = (int16_t)(x * w) */
+static uint8_t LCOS256[256];     /* Mirrored LCOS[0..127] x 2 for zero-mask add.b wrap */
+static uint8_t LCOS_NEG[256];    /* 1 if (a & 127) in [33..95], else 0 */
+static int16_t respV_e[57], respV_o[56], respU_f[57]; /* Pre-mirrored responses */
 static int g_tables_inited = 0;
 
 static void init_weight_offsets(void) {
     int i, j, b, x, w;
     if (g_tables_inited) return;
     for (i = 0; i < 560; i++) EMB_OFF[i] = (uint8_t)((EMB[i] + 8) << 1);
+    for (i = 0; i < 256; i++) {
+        uint8_t a = (uint8_t)(i & 127);
+        LCOS256[i] = LCOS[a];
+        LCOS_NEG[i] = (uint8_t)((uint8_t)(a - 33) < 63 ? 1 : 0);
+    }
     /* Pack WW[0..14] (15x16, padded to 16x16 with zero row) into [6x16], [6x16], [4x16] */
     {
         uint8_t *p = WW_B6;
@@ -465,8 +473,9 @@ static inline uint8_t lerp16(uint8_t a, uint8_t b, uint8_t t) {
 static int16_t cosSum(const uint8_t *s, uint8_t angle, uint8_t step, uint8_t n) {
 #ifdef __m68k__
     int16_t sum = 0;
-    const uint8_t *lcos = LCOS;
+    const uint8_t *lcos = LCOS256;
     const uint8_t *expt = EXPT;
+    const uint8_t *lneg = LCOS_NEG;
     int16_t cnt = (int16_t)(n - 1);
     uint16_t ang = (uint16_t)(angle & 127);
     uint16_t stp = (uint16_t)step;
@@ -477,20 +486,17 @@ static int16_t cosSum(const uint8_t *s, uint8_t angle, uint8_t step, uint8_t n) 
         "add.b   0(%2,%4.w),%5\n\t"
         "bcc.s   2f\n\t"
         "move.b  0(%3,%5.w),%6\n\t"
-        "cmp.w   #33,%4\n\t"
-        "blo.s   3f\n\t"
-        "cmp.w   #96,%4\n\t"
-        "bhs.s   3f\n\t"
-        "sub.w   %6,%0\n\t"
+        "tst.b   0(%9,%4.w)\n\t"
+        "bne.s   3f\n\t"
+        "add.w   %6,%0\n\t"
         "bra.s   2f\n\t"
         "3:\n\t"
-        "add.w   %6,%0\n\t"
+        "sub.w   %6,%0\n\t"
         "2:\n\t"
-        "add.w   %8,%4\n\t"
-        "andi.w  #127,%4\n\t"
+        "add.b   %8,%4\n\t"
         "dbra    %7,1b\n\t"
         : "+d" (sum), "+a" (s), "+a" (lcos), "+a" (expt), "+d" (ang), "+d" (t), "+d" (e), "+d" (cnt)
-        : "d" (stp)
+        : "d" (stp), "a" (lneg)
         : "cc"
     );
     return sum;
@@ -580,53 +586,149 @@ static void spectrum(void) {
     specU[31] = subSat(specU[31], 16);
 }
 
-static inline void addPulse(uint8_t at, const int16_t *r, int half) {
-    uint8_t i;
+static void mirror_respV(void) {
+    int i;
+    for (i = 0; i < 28; i++) respV_e[i] = respV[56 - i * 2];
+    for (i = 0; i < 29; i++) respV_e[28 + i] = respV[i * 2];
+    for (i = 0; i < 28; i++) respV_o[i] = respV[55 - i * 2];
+    for (i = 0; i < 28; i++) respV_o[28 + i] = respV[1 + i * 2];
+}
+
+static void mirror_respU(void) {
+    int i;
+    for (i = 0; i < 28; i++) respU_f[i] = respU[28 - i];
+    for (i = 0; i < 29; i++) respU_f[28 + i] = respU[i];
+}
+
+static inline void vec_add56_68k(int16_t *dst, const int16_t *src) {
+#ifdef __m68k__
+    int16_t cnt = 13;
+    int16_t t;
+    __asm__ __volatile__ (
+        "1:\n\t"
+        "move.w  (%1)+,%3\n\t"
+        "add.w   %3,(%0)+\n\t"
+        "move.w  (%1)+,%3\n\t"
+        "add.w   %3,(%0)+\n\t"
+        "move.w  (%1)+,%3\n\t"
+        "add.w   %3,(%0)+\n\t"
+        "move.w  (%1)+,%3\n\t"
+        "add.w   %3,(%0)+\n\t"
+        "dbra    %2,1b\n\t"
+        : "+a" (dst), "+a" (src), "+d" (cnt), "=&d" (t)
+        :
+        : "cc", "memory"
+    );
+#else
+    int i;
+    for (i = 0; i < 56; i++) dst[i] += src[i];
+#endif
+}
+
+static inline void vec_sub56_68k(int16_t *dst, const int16_t *src) {
+#ifdef __m68k__
+    int16_t cnt = 13;
+    int16_t t;
+    __asm__ __volatile__ (
+        "1:\n\t"
+        "move.w  (%1)+,%3\n\t"
+        "sub.w   %3,(%0)+\n\t"
+        "move.w  (%1)+,%3\n\t"
+        "sub.w   %3,(%0)+\n\t"
+        "move.w  (%1)+,%3\n\t"
+        "sub.w   %3,(%0)+\n\t"
+        "move.w  (%1)+,%3\n\t"
+        "sub.w   %3,(%0)+\n\t"
+        "dbra    %2,1b\n\t"
+        : "+a" (dst), "+a" (src), "+d" (cnt), "=&d" (t)
+        :
+        : "cc", "memory"
+    );
+#else
+    int i;
+    for (i = 0; i < 56; i++) dst[i] -= src[i];
+#endif
+}
+
+static inline void vec_add_n(int16_t *dst, const int16_t *src, int n) {
+#ifdef __m68k__
+    if (n <= 0) return;
+    int16_t cnt = (int16_t)(n - 1);
+    int16_t t;
+    __asm__ __volatile__ (
+        "1:\n\t"
+        "move.w  (%1)+,%3\n\t"
+        "add.w   %3,(%0)+\n\t"
+        "dbra    %2,1b\n\t"
+        : "+a" (dst), "+a" (src), "+d" (cnt), "=&d" (t)
+        :
+        : "cc", "memory"
+    );
+#else
+    int i;
+    for (i = 0; i < n; i++) dst[i] += src[i];
+#endif
+}
+
+static inline void vec_sub_n(int16_t *dst, const int16_t *src, int n) {
+#ifdef __m68k__
+    if (n <= 0) return;
+    int16_t cnt = (int16_t)(n - 1);
+    int16_t t;
+    __asm__ __volatile__ (
+        "1:\n\t"
+        "move.w  (%1)+,%3\n\t"
+        "sub.w   %3,(%0)+\n\t"
+        "dbra    %2,1b\n\t"
+        : "+a" (dst), "+a" (src), "+d" (cnt), "=&d" (t)
+        :
+        : "cc", "memory"
+    );
+#else
+    int i;
+    for (i = 0; i < n; i++) dst[i] -= src[i];
+#endif
+}
+
+static inline void addPulse(uint8_t at, int half) {
     if (!half) {
-        const int16_t *p = r + 56;
         if (at <= 199) {
-            int16_t *dst = ring + at;
-            for (i = 28; i; i--, p -= 2) *dst++ += *p;
-            for (i = 29; i; i--, p += 2) *dst++ += *p;
+            vec_add56_68k(ring + at, respV_e);
+            ring[at + 56] += respV_e[56];
         } else {
-            for (i = 28; i; i--, p -= 2) ring[at++] += *p;
-            for (i = 29; i; i--, p += 2) ring[at++] += *p;
+            int n1 = 256 - at;
+            vec_add_n(ring + at, respV_e, n1);
+            vec_add_n(ring, respV_e + n1, 57 - n1);
         }
     } else {
         at++;
-        const int16_t *p = r + 55;
         if (at <= 200) {
-            int16_t *dst = ring + at;
-            for (i = 28; i; i--, p -= 2) *dst++ += *p;
-            p = r + 1;
-            for (i = 28; i; i--, p += 2) *dst++ += *p;
+            vec_add56_68k(ring + at, respV_o);
         } else {
-            for (i = 28; i; i--, p -= 2) ring[at++] += *p;
-            p = r + 1;
-            for (i = 28; i; i--, p += 2) ring[at++] += *p;
+            int n1 = 256 - at;
+            vec_add_n(ring + at, respV_o, n1);
+            vec_add_n(ring, respV_o + n1, 56 - n1);
         }
     }
 }
 
-static void addNoise(uint8_t at, int neg) {
-    const int16_t *p = respU + 28;
-    uint8_t i;
+static inline void addNoise(uint8_t at, int neg) {
     if (at <= 199) {
-        int16_t *dst = ring + at;
         if (!neg) {
-            for (i = 28; i; i--) *dst++ += *p--;
-            for (i = 29; i; i--) *dst++ += *p++;
+            vec_add56_68k(ring + at, respU_f);
+            ring[at + 56] += respU_f[56];
         } else {
-            for (i = 28; i; i--) *dst++ -= *p--;
-            for (i = 29; i; i--) *dst++ -= *p++;
+            vec_sub56_68k(ring + at, respU_f);
+            ring[at + 56] -= respU_f[56];
         }
     } else {
+        int n1 = 256 - at;
         if (!neg) {
-            for (i = 28; i; i--) ring[at++] += *p--;
-            for (i = 29; i; i--) ring[at++] += *p++;
+            vec_add_n(ring + at, respU_f, n1);
+            vec_add_n(ring, respU_f + n1, 57 - n1);
         } else {
-            for (i = 28; i; i--) ring[at++] -= *p--;
-            for (i = 29; i; i--) ring[at++] -= *p++;
+            vec_sub_n(ring + at, respU_f, n1);
+            vec_sub_n(ring, respU_f + n1, 57 - n1);
         }
     }
 }
@@ -639,7 +741,7 @@ static void overlapAdd(uint8_t base, int voiced, int unvoiced) {
     for (; !(pitchPhase & 0x8000); pitchPhase = (uint16_t)(pitchPhase + period)) {
         if (!voiced) continue;
         uint16_t q = (uint16_t)(pitchPhase + 64);
-        addPulse((uint8_t)(base + (uint8_t)(q >> 8)), respV, (q & 0x80) != 0);
+        addPulse((uint8_t)(base + (uint8_t)(q >> 8)), (q & 0x80) != 0);
     }
     pitchPhase &= 0x7FFF;
     if (!unvoiced) return;
@@ -859,6 +961,182 @@ static int parse_text(const char *text) {
  * ========================================================================== */
 static int16_t g_prev_s12 = 0;
 
+#ifdef __m68k__
+static const int8_t ADPCM_DIFF2[8] = { -2, -2, -2, -2, 4, 8, 12, 16 };
+
+/* Encode n pairs (2*n input samples) from ring -> n ADPCM bytes at 7.8125 kHz (all in registers!) */
+static void adpcm_enc_7k_pairs_68k(int16_t *rp, uint8_t *dst, int n_pairs, int16_t *est_io, int8_t *sidx_io) {
+    struct {
+        int16_t *rp;
+        uint8_t *dst;
+        const int16_t *st;
+        const int8_t  *df;
+        int16_t est;
+        int16_t sidx_b;
+        int16_t cnt;
+    } p;
+    p.rp = rp; p.dst = dst; p.st = ADPCM_STEP; p.df = ADPCM_DIFF2;
+    p.est = *est_io; p.sidx_b = (int16_t)((int16_t)(*sidx_io) << 1);
+    p.cnt = (int16_t)(n_pairs - 1);
+    __asm__ __volatile__ (
+        "movea.l %0,%%a4\n\t"
+        "movem.l %%d2-%%d7/%%a2-%%a3,-(%%sp)\n\t"
+        "movea.l (%%a4),%%a0\n\t"
+        "movea.l 4(%%a4),%%a1\n\t"
+        "movea.l 8(%%a4),%%a2\n\t"
+        "movea.l 12(%%a4),%%a3\n\t"
+        "move.w  16(%%a4),%%d0\n\t" /* est */
+        "move.w  18(%%a4),%%d1\n\t" /* sidx*2 */
+        "move.w  20(%%a4),%%d7\n\t" /* cnt */
+        "1:\n\t"
+        /* --- Sample 0 -> low nibble in d6 --- */
+        "move.w  (%%a0),%%d2\n\t"
+        "clr.w   (%%a0)+\n\t"
+        "cmp.w   #2047,%%d2\n\t"
+        "ble.s   10f\n\t"
+        "move.w  #2047,%%d2\n\t"
+        "bra.s   11f\n\t"
+        "10:\n\t"
+        "cmp.w   #-2048,%%d2\n\t"
+        "bge.s   11f\n\t"
+        "move.w  #-2048,%%d2\n\t"
+        "11:\n\t"
+        "moveq   #0,%%d3\n\t"
+        "sub.w   %%d0,%%d2\n\t"
+        "bpl.s   12f\n\t"
+        "moveq   #8,%%d3\n\t"
+        "neg.w   %%d2\n\t"
+        "12:\n\t"
+        "move.w  0(%%a2,%%d1.w),%%d4\n\t"
+        "move.w  %%d4,%%d5\n\t"
+        "asr.w   #3,%%d5\n\t"
+        "cmp.w   %%d4,%%d2\n\t"
+        "blt.s   13f\n\t"
+        "or.w    #4,%%d3\n\t"
+        "sub.w   %%d4,%%d2\n\t"
+        "add.w   %%d4,%%d5\n\t"
+        "13:\n\t"
+        "asr.w   #1,%%d4\n\t"
+        "cmp.w   %%d4,%%d2\n\t"
+        "blt.s   14f\n\t"
+        "or.w    #2,%%d3\n\t"
+        "sub.w   %%d4,%%d2\n\t"
+        "add.w   %%d4,%%d5\n\t"
+        "14:\n\t"
+        "asr.w   #1,%%d4\n\t"
+        "cmp.w   %%d4,%%d2\n\t"
+        "blt.s   15f\n\t"
+        "or.w    #1,%%d3\n\t"
+        "add.w   %%d4,%%d5\n\t"
+        "15:\n\t"
+        "btst    #3,%%d3\n\t"
+        "beq.s   16f\n\t"
+        "sub.w   %%d5,%%d0\n\t"
+        "cmp.w   #-2048,%%d0\n\t"
+        "bge.s   17f\n\t"
+        "move.w  #-2048,%%d0\n\t"
+        "bra.s   17f\n\t"
+        "16:\n\t"
+        "add.w   %%d5,%%d0\n\t"
+        "cmp.w   #2047,%%d0\n\t"
+        "ble.s   17f\n\t"
+        "move.w  #2047,%%d0\n\t"
+        "17:\n\t"
+        "move.w  %%d3,%%d6\n\t" /* save lo nibble */
+        "and.w   #7,%%d3\n\t"
+        "move.b  0(%%a3,%%d3.w),%%d2\n\t"
+        "ext.w   %%d2\n\t"
+        "add.w   %%d2,%%d1\n\t"
+        "bpl.s   18f\n\t"
+        "moveq   #0,%%d1\n\t"
+        "bra.s   19f\n\t"
+        "18:\n\t"
+        "cmp.w   #96,%%d1\n\t"
+        "ble.s   19f\n\t"
+        "moveq   #96,%%d1\n\t"
+        "19:\n\t"
+        /* --- Sample 1 -> high nibble in d3 --- */
+        "move.w  (%%a0),%%d2\n\t"
+        "clr.w   (%%a0)+\n\t"
+        "cmp.w   #2047,%%d2\n\t"
+        "ble.s   20f\n\t"
+        "move.w  #2047,%%d2\n\t"
+        "bra.s   21f\n\t"
+        "20:\n\t"
+        "cmp.w   #-2048,%%d2\n\t"
+        "bge.s   21f\n\t"
+        "move.w  #-2048,%%d2\n\t"
+        "21:\n\t"
+        "moveq   #0,%%d3\n\t"
+        "sub.w   %%d0,%%d2\n\t"
+        "bpl.s   22f\n\t"
+        "moveq   #8,%%d3\n\t"
+        "neg.w   %%d2\n\t"
+        "22:\n\t"
+        "move.w  0(%%a2,%%d1.w),%%d4\n\t"
+        "move.w  %%d4,%%d5\n\t"
+        "asr.w   #3,%%d5\n\t"
+        "cmp.w   %%d4,%%d2\n\t"
+        "blt.s   23f\n\t"
+        "or.w    #4,%%d3\n\t"
+        "sub.w   %%d4,%%d2\n\t"
+        "add.w   %%d4,%%d5\n\t"
+        "23:\n\t"
+        "asr.w   #1,%%d4\n\t"
+        "cmp.w   %%d4,%%d2\n\t"
+        "blt.s   24f\n\t"
+        "or.w    #2,%%d3\n\t"
+        "sub.w   %%d4,%%d2\n\t"
+        "add.w   %%d4,%%d5\n\t"
+        "24:\n\t"
+        "asr.w   #1,%%d4\n\t"
+        "cmp.w   %%d4,%%d2\n\t"
+        "blt.s   25f\n\t"
+        "or.w    #1,%%d3\n\t"
+        "add.w   %%d4,%%d5\n\t"
+        "25:\n\t"
+        "btst    #3,%%d3\n\t"
+        "beq.s   26f\n\t"
+        "sub.w   %%d5,%%d0\n\t"
+        "cmp.w   #-2048,%%d0\n\t"
+        "bge.s   27f\n\t"
+        "move.w  #-2048,%%d0\n\t"
+        "bra.s   27f\n\t"
+        "26:\n\t"
+        "add.w   %%d5,%%d0\n\t"
+        "cmp.w   #2047,%%d0\n\t"
+        "ble.s   27f\n\t"
+        "move.w  #2047,%%d0\n\t"
+        "27:\n\t"
+        "move.w  %%d3,%%d2\n\t"
+        "lsl.w   #4,%%d2\n\t"
+        "or.w    %%d2,%%d6\n\t"
+        "move.b  %%d6,(%%a1)+\n\t"
+        "and.w   #7,%%d3\n\t"
+        "move.b  0(%%a3,%%d3.w),%%d2\n\t"
+        "ext.w   %%d2\n\t"
+        "add.w   %%d2,%%d1\n\t"
+        "bpl.s   28f\n\t"
+        "moveq   #0,%%d1\n\t"
+        "bra.s   29f\n\t"
+        "28:\n\t"
+        "cmp.w   #96,%%d1\n\t"
+        "ble.s   29f\n\t"
+        "moveq   #96,%%d1\n\t"
+        "29:\n\t"
+        "dbra    %%d7,1b\n\t"
+        "move.w  %%d0,16(%%a4)\n\t"
+        "move.w  %%d1,18(%%a4)\n\t"
+        "movem.l (%%sp)+,%%d2-%%d7/%%a2-%%a3\n\t"
+        :
+        : "a" (&p)
+        : "d0", "d1", "a0", "a1", "a4", "cc", "memory"
+    );
+    *est_io = p.est;
+    *sidx_io = (int8_t)(p.sidx_b >> 1);
+}
+#endif
+
 static void emit_ring_samples(uint8_t start_idx, int count, int upsample_2x) {
     int16_t est = g_adpcm.est;
     int8_t sidx = g_adpcm.step_idx;
@@ -889,6 +1167,16 @@ static void emit_ring_samples(uint8_t start_idx, int count, int upsample_2x) {
         out_bytes += (uint32_t)n;
         for (; i < count; i++) *rp++ = 0;
     } else {
+#ifdef __m68k__
+        if (!nibble_hi && (count >= 2) && (out_bytes + (uint32_t)(count >> 1) <= ADPCM_BUF_SIZE)) {
+            int np = count >> 1;
+            adpcm_enc_7k_pairs_68k(rp, dst, np, &est, &sidx);
+            rp += np << 1;
+            dst += np;
+            out_bytes += (uint32_t)np;
+            count &= 1;
+        }
+#endif
         for (i = 0; i < count; i++) {
             int16_t v = *rp;
             *rp++ = 0;
@@ -945,6 +1233,8 @@ static void render_one_frame(int reuse_resp, int *last_v, int *last_u) {
         maxLevel = 0;
         v = response(specV, respV, 1);
         u = response(specU, respU, 2);
+        if (v) mirror_respV();
+        if (u) mirror_respU();
         *last_v = v;
         *last_u = u;
     } else {
@@ -1087,7 +1377,7 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Pico for X68000 v1.4.1 (996B neural TTS, 6-wide ASM + DMA stream)\n");
+    printf("Koyori-TTS Pico for X68000 v1.5.0 (996B neural TTS, FULL 68k ASM + DMA stream)\n");
     printf("Usage: koyori68k.x [options] [kana/romaji text]\n");
     printf("Options:\n");
     printf("  -stream   Real-time streaming playback via Linked-Chain ADPCM DMA\n");
@@ -1135,7 +1425,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("Koyori-TTS Pico for X68000 v1.4.1 (%d Hz ADPCM%s%s)\n",
+    printf("Koyori-TTS Pico for X68000 v1.5.0 (%d Hz ADPCM%s%s)\n",
            sr, half_mode ? ", 32ms-half" : "", stream_mode ? ", DMA stream" : "");
     init_weight_offsets();
 #ifdef __m68k__
