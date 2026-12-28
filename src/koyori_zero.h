@@ -1233,7 +1233,7 @@ z_parsed_ok:
     g_rs.started = 0;
     g_rs.chunk_off = 0;
     g_rs.chunk_frames = 0;
-    g_rs.preroll_chunks = 2;
+    g_rs.preroll_chunks = upsample_2x ? 2 : 4;
     g_rs.ts0 = _iocs_ontime();
     if (stream_mode) _iocs_adpcmmod(0);
 #endif
