@@ -101,20 +101,39 @@ static int16_t  f0s;
 static uint16_t pitchPhase, rng;
 static uint8_t  maxLevel;
 
-/* Pre-shifted byte-offset weight tables: (w + 8) * 2 in [0..30] for zero-MULS.W macCol! */
+/* Pre-shifted byte-offset weight tables + 32 KB MUL_4B[1024][16] LUT (zero MULS.W!) */
 static uint8_t WW_OFF[288];
-static uint8_t WR_OFF[256];
-static uint8_t WO_OFF[384];
+static uint8_t WR_B6[16 * 16]; /* 3 blocks: [6x16], [6x16], [4x16] */
+static uint8_t WO_B6[16 * 24]; /* 4 blocks: [6x16] x 4 */
 static uint8_t EMB_OFF[560];
+static int16_t MUL_4B[1024][16]; /* MUL_4B[x + 512][w + 8] = (int16_t)(x * w) */
 static int g_tables_inited = 0;
 
 static void init_weight_offsets(void) {
-    int i;
+    int i, j, b, x, w;
     if (g_tables_inited) return;
     for (i = 0; i < 288; i++) WW_OFF[i]  = (uint8_t)((WW[i]  + 8) << 1);
-    for (i = 0; i < 256; i++) WR_OFF[i]  = (uint8_t)((WR[i]  + 8) << 1);
-    for (i = 0; i < 384; i++) WO_OFF[i]  = (uint8_t)((WO[i]  + 8) << 1);
     for (i = 0; i < 560; i++) EMB_OFF[i] = (uint8_t)((EMB[i] + 8) << 1);
+    /* Pack WR (16x16) into [6x16], [6x16], [4x16] for register-resident matvec */
+    {
+        uint8_t *p = WR_B6;
+        for (j = 0; j < 16; j++) for (i = 0; i < 6; i++)  *p++ = (uint8_t)((WR[j * 16 + i]      + 8) << 1);
+        for (j = 0; j < 16; j++) for (i = 6; i < 12; i++) *p++ = (uint8_t)((WR[j * 16 + i]      + 8) << 1);
+        for (j = 0; j < 16; j++) for (i = 12; i < 16; i++) *p++ = (uint8_t)((WR[j * 16 + i]     + 8) << 1);
+    }
+    /* Pack WO (16x24) into 4 blocks of [6x16] */
+    {
+        uint8_t *p = WO_B6;
+        for (b = 0; b < 4; b++)
+            for (j = 0; j < 16; j++)
+                for (i = 0; i < 6; i++)
+                    *p++ = (uint8_t)((WO[j * 24 + b * 6 + i] + 8) << 1);
+    }
+    /* Precompute MUL_4B[x + 512][w + 8] = (int16_t)(x * w) for x in [-512..511], w in [-8..7] */
+    for (x = -512; x < 512; x++) {
+        int16_t *row = MUL_4B[x + 512];
+        for (w = -8; w < 8; w++) row[w + 8] = (int16_t)(x * w);
+    }
     g_tables_inited = 1;
 }
 
@@ -144,13 +163,18 @@ static inline void build_mul16_tbl(int16_t tbl[16], int16_t x) {
     tbl[15] = x7;
 }
 
-/* Zero-MULS.W 4-bit LUT macCol for n=16 or n=24 (4x unrolled MC68000 ASM) */
+/* Zero-MULS.W 4-bit LUT macCol for n=16 (uses precomputed MUL_4B when |x| < 512) */
 static void macCol_off(int16_t *a, const uint8_t *w_off, int16_t x, uint8_t n) {
     if (x == 0) return;
-    int16_t tbl[16];
-    build_mul16_tbl(tbl, x);
+    int16_t tbl_stk[16];
+    const int16_t *tp;
+    if (x >= -512 && x < 512) {
+        tp = MUL_4B[x + 512];
+    } else {
+        build_mul16_tbl(tbl_stk, x);
+        tp = tbl_stk;
+    }
 #ifdef __m68k__
-    const int16_t *tp = tbl;
     int16_t cnt = (int16_t)((n >> 2) - 1);
     int32_t idx = 0, tmp;
     __asm__ __volatile__ (
@@ -175,7 +199,127 @@ static void macCol_off(int16_t *a, const uint8_t *w_off, int16_t x, uint8_t n) {
 #else
     uint8_t i;
     for (i = 0; i < n; i++) {
-        a[i] = (int16_t)(a[i] + tbl[w_off[i] >> 1]);
+        a[i] = (int16_t)(a[i] + tp[w_off[i] >> 1]);
+    }
+#endif
+}
+
+/* 6-wide register-resident matvec: out[0..5] += sum_{j=0..15} w6_16[j*6 + 0..5] * u[j] (22 cyc/MAC!) */
+static void matvec_b6_16(int16_t *out6, const uint8_t *w6_16, const int16_t *u16) {
+#ifdef __m68k__
+    const void *args[4] = { out6, w6_16, u16, MUL_4B[512] };
+    __asm__ __volatile__ (
+        "movea.l %0,%%a0\n\t"
+        "movem.l %%d2-%%d7/%%a2-%%a4,-(%%sp)\n\t"
+        "movea.l 4(%%a0),%%a1\n\t"
+        "movea.l 8(%%a0),%%a2\n\t"
+        "movea.l 12(%%a0),%%a3\n\t"
+        "movea.l (%%a0),%%a0\n\t"
+        "move.w  (%%a0),%%d0\n\t"
+        "move.w  2(%%a0),%%d1\n\t"
+        "move.w  4(%%a0),%%d2\n\t"
+        "move.w  6(%%a0),%%d3\n\t"
+        "move.w  8(%%a0),%%d4\n\t"
+        "move.w  10(%%a0),%%d5\n\t"
+        "moveq   #15,%%d7\n\t"
+        "1:\n\t"
+        "move.w  (%%a2)+,%%d6\n\t"
+        "beq.s   2f\n\t"
+        "asl.w   #5,%%d6\n\t"
+        "lea     0(%%a3,%%d6.w),%%a4\n\t"
+        "moveq   #0,%%d6\n\t"
+        "move.b  (%%a1)+,%%d6\n\t"
+        "add.w   0(%%a4,%%d6.w),%%d0\n\t"
+        "move.b  (%%a1)+,%%d6\n\t"
+        "add.w   0(%%a4,%%d6.w),%%d1\n\t"
+        "move.b  (%%a1)+,%%d6\n\t"
+        "add.w   0(%%a4,%%d6.w),%%d2\n\t"
+        "move.b  (%%a1)+,%%d6\n\t"
+        "add.w   0(%%a4,%%d6.w),%%d3\n\t"
+        "move.b  (%%a1)+,%%d6\n\t"
+        "add.w   0(%%a4,%%d6.w),%%d4\n\t"
+        "move.b  (%%a1)+,%%d6\n\t"
+        "add.w   0(%%a4,%%d6.w),%%d5\n\t"
+        "dbra    %%d7,1b\n\t"
+        "bra.s   3f\n\t"
+        "2:\n\t"
+        "addq.l  #6,%%a1\n\t"
+        "dbra    %%d7,1b\n\t"
+        "3:\n\t"
+        "move.w  %%d0,(%%a0)+\n\t"
+        "move.w  %%d1,(%%a0)+\n\t"
+        "move.w  %%d2,(%%a0)+\n\t"
+        "move.w  %%d3,(%%a0)+\n\t"
+        "move.w  %%d4,(%%a0)+\n\t"
+        "move.w  %%d5,(%%a0)+\n\t"
+        "movem.l (%%sp)+,%%d2-%%d7/%%a2-%%a4\n\t"
+        :
+        : "a" (args)
+        : "d0", "d1", "a0", "a1", "cc", "memory"
+    );
+#else
+    int j, i;
+    for (j = 0; j < 16; j++, w6_16 += 6) {
+        int16_t x = u16[j];
+        if (!x) continue;
+        const int16_t *tp = MUL_4B[x + 512];
+        for (i = 0; i < 6; i++) out6[i] = (int16_t)(out6[i] + tp[w6_16[i] >> 1]);
+    }
+#endif
+}
+
+/* 4-wide register-resident matvec: out[0..3] += sum_{j=0..15} w4_16[j*4 + 0..3] * u[j] */
+static void matvec_b4_16(int16_t *out4, const uint8_t *w4_16, const int16_t *u16) {
+#ifdef __m68k__
+    const void *args[4] = { out4, w4_16, u16, MUL_4B[512] };
+    __asm__ __volatile__ (
+        "movea.l %0,%%a0\n\t"
+        "movem.l %%d2-%%d5/%%a2-%%a4,-(%%sp)\n\t"
+        "movea.l 4(%%a0),%%a1\n\t"
+        "movea.l 8(%%a0),%%a2\n\t"
+        "movea.l 12(%%a0),%%a3\n\t"
+        "movea.l (%%a0),%%a0\n\t"
+        "move.w  (%%a0),%%d0\n\t"
+        "move.w  2(%%a0),%%d1\n\t"
+        "move.w  4(%%a0),%%d2\n\t"
+        "move.w  6(%%a0),%%d3\n\t"
+        "moveq   #15,%%d5\n\t"
+        "1:\n\t"
+        "move.w  (%%a2)+,%%d4\n\t"
+        "beq.s   2f\n\t"
+        "asl.w   #5,%%d4\n\t"
+        "lea     0(%%a3,%%d4.w),%%a4\n\t"
+        "moveq   #0,%%d4\n\t"
+        "move.b  (%%a1)+,%%d4\n\t"
+        "add.w   0(%%a4,%%d4.w),%%d0\n\t"
+        "move.b  (%%a1)+,%%d4\n\t"
+        "add.w   0(%%a4,%%d4.w),%%d1\n\t"
+        "move.b  (%%a1)+,%%d4\n\t"
+        "add.w   0(%%a4,%%d4.w),%%d2\n\t"
+        "move.b  (%%a1)+,%%d4\n\t"
+        "add.w   0(%%a4,%%d4.w),%%d3\n\t"
+        "dbra    %%d5,1b\n\t"
+        "bra.s   3f\n\t"
+        "2:\n\t"
+        "addq.l  #4,%%a1\n\t"
+        "dbra    %%d5,1b\n\t"
+        "3:\n\t"
+        "move.w  %%d0,(%%a0)+\n\t"
+        "move.w  %%d1,(%%a0)+\n\t"
+        "move.w  %%d2,(%%a0)+\n\t"
+        "move.w  %%d3,(%%a0)+\n\t"
+        "movem.l (%%sp)+,%%d2-%%d5/%%a2-%%a4\n\t"
+        :
+        : "a" (args)
+        : "d0", "d1", "a0", "a1", "cc", "memory"
+    );
+#else
+    int j, i;
+    for (j = 0; j < 16; j++, w4_16 += 4) {
+        int16_t x = u16[j];
+        if (!x) continue;
+        const int16_t *tp = MUL_4B[x + 512];
+        for (i = 0; i < 4; i++) out4[i] = (int16_t)(out4[i] + tp[w4_16[i] >> 1]);
     }
 #endif
 }
@@ -244,13 +388,16 @@ static void net(uint8_t i, uint8_t pos) {
     for (j = 0; j < 16; j++) u[j] = tanhLookup(TANH1, acc[j]);
     for (pass = 0; pass < 4; pass++) {
         load16(acc, CC, 16);
-        wo = WR_OFF;
-        for (j = 0; j < 16; j++, wo += 16) macCol_off(acc, wo, u[j], 16);
+        matvec_b6_16(acc,      WR_B6,       u);
+        matvec_b6_16(acc + 6,  WR_B6 + 96,  u);
+        matvec_b4_16(acc + 12, WR_B6 + 192, u);
         for (j = 0; j < 16; j++) u[j] = (int16_t)(u[j] + tanhLookup(TANH2, acc[j]));
     }
     load16(acc, CZ, 24);
-    wo = WO_OFF;
-    for (j = 0; j < 16; j++, wo += 24) macCol_off(acc, wo, u[j], 24);
+    matvec_b6_16(acc,      WO_B6,       u);
+    matvec_b6_16(acc + 6,  WO_B6 + 96,  u);
+    matvec_b6_16(acc + 12, WO_B6 + 192, u);
+    matvec_b6_16(acc + 18, WO_B6 + 288, u);
     int16_t pac[6];
     memcpy(pac, spac, sizeof pac);
     macCol(pac, WP + 23 * 6, (int16_t)(phase * 4), 6);
@@ -818,7 +965,7 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Pico for X68000 v1.1.0 (996B neural TTS, 4-bit LUT + 68k ASM)\n");
+    printf("Koyori-TTS Pico for X68000 v1.2.0 (996B neural TTS, 6-wide reg-ASM + 32KB LUT)\n");
     printf("Usage: koyori68k.x [options] [kana/romaji text]\n");
     printf("Options:\n");
     printf("  -15k      Output 15.625 kHz ADPCM (2x midpoint-interpolated, default)\n");
@@ -858,7 +1005,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("Koyori-TTS Pico for X68000 v1.1.0 (%d Hz ADPCM)\n", sr);
+    printf("Koyori-TTS Pico for X68000 v1.2.0 (%d Hz ADPCM)\n", sr);
+    init_weight_offsets();
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();
     int frames = synthesize_koyori_x68k(text, upsample_2x);
