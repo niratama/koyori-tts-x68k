@@ -1467,6 +1467,7 @@ static void print_help(void) {
     printf("  -7k       Output 7.8125 kHz ADPCM (native 1:1, half buffer)\n");
     printf("  -g2p      Force awa-g2p (kanji + numbers + English -> kana)\n");
     printf("  -raw      Disable awa-g2p (direct kana + '^' accent or Romaji)\n");
+    printf("  -dicfile <path>  Specify external dictionary file (default: DIC.DAT)\n");
     printf("  -help     Show this help message\n");
     printf("Notes:\n");
     printf("  By default, Shift-JIS/UTF-8 kanji & digits automatically use awa-g2p\n");
@@ -1484,6 +1485,7 @@ int main(int argc, char **argv) {
     int adpcm_mode = 0x0403;
     int stream_mode = 0;
     int half_mode = 0;
+    const char *dic_path = "DIC.DAT";
     int g2p_mode = 0; /* 0: auto, 1: force -g2p, -1: -raw */
     int i;
 
@@ -1508,13 +1510,15 @@ int main(int argc, char **argv) {
             g2p_mode = 1;
         } else if (strcmp(argv[i], "-raw") == 0 || strcmp(argv[i], "-nog2p") == 0) {
             g2p_mode = -1;
+        } else if ((strcmp(argv[i], "-dicfile") == 0 || strcmp(argv[i], "-df") == 0) && i + 1 < argc) {
+            dic_path = argv[++i];
         } else {
             text = argv[i];
         }
     }
 
     int use_g2p = (g2p_mode > 0) || (g2p_mode == 0 && should_use_awa_g2p(text));
-    if (use_g2p) dic_load("DIC.DAT");
+    if (use_g2p) dic_load(dic_path);
     printf("Koyori-TTS Pico for X68000 v1.7.1 (%d Hz ADPCM%s%s%s)\n",
            sr, use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "",
            half_mode ? ", 32ms-half" : "",

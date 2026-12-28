@@ -46,6 +46,7 @@ C>koyori68k.x "konnichiwa, koyori pi^ko desu."
 | `-7k` | 7.8125 kHz ADPCM 出力（1:1 ネイティブ出力、高速・省バッファ） |
 | `-g2p` | `awa-g2p` を強制使用（英字・数字のカタカナ読み上げ等） |
 | `-raw` | `awa-g2p` を無効化（従来のかな＋`^`・ローマ字直接入力） |
+| `-dicfile <path>` | 外部辞書ファイルパスを指定（`-df` も可、デフォルト `DIC.DAT`、フル版は `DIC_FULL.DAT`） |
 | `-help` | ヘルプ表示（`-h`, `--help`, `-?` も可） |
 
 ---
