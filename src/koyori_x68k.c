@@ -18,6 +18,7 @@
 #endif
 
 #include "koyori_tables.h"
+#include "awa_g2p_sjis.h"
 
 #define KOYORI_MAX_PHONES 254
 #define ADPCM_BUF_SIZE    131072
@@ -1280,8 +1281,80 @@ static void render_one_frame(int reuse_resp, int *last_v, int *last_u) {
     g_rs.frames++;
 }
 
-static int synthesize_koyori_x68k(const char *text, int upsample_2x, int stream_mode, int adpcm_mode, int half_mode) {
+/* Auto-detect whether text needs awa-g2p (contains kanji or digits) */
+static int should_use_awa_g2p(const char *text) {
+    const uint8_t *s = (const uint8_t *)text;
+    while (*s) {
+        uint8_t c = s[0];
+        if (c < 0x80) {
+            if (c >= '0' && c <= '9') return 1;
+            s++;
+            continue;
+        }
+        if ((c & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+            uint16_t u = (uint16_t)(((uint16_t)(c & 15) << 12) | ((uint16_t)(s[1] & 63) << 6) | (s[2] & 63));
+            if ((u >= 0x4E00 && u <= 0x9FFF) || u == 0x3005 || (u >= 0xFF10 && u <= 0xFF19)) return 1;
+            s += 3;
+            continue;
+        }
+        uint8_t c1 = s[1];
+        if (!c1) break;
+        if ((c >= 0x88 && c <= 0x9F) || (c >= 0xE0 && c <= 0xFC)) return 1; /* SJIS kanji */
+        if (c == 0x82 && c1 >= 0x4F && c1 <= 0x58) return 1;                /* SJIS full-width digits */
+        s += 2;
+    }
+    return 0;
+}
+
+/* Convert awa-g2p Unicode codepoints into Koyori-compatible UTF-8 kana + '^' accent string */
+static int g2p_to_koyori_utf8(const char *input, char *out, int max_out) {
+    static uint32_t cp[G2P_MAX_CP];
+    int n = awa_g2p_convert_cp(input, cp, G2P_MAX_CP);
+    int i, pos = 0;
+    int has_kana = 0, has_acc = 0, last_was_kana = 0;
+
+    for (i = 0; i < n && pos < max_out - 4; i++) {
+        uint32_t u = cp[i];
+        if (u >= 0x30A1u && u <= 0x30F6u) u -= 0x60u; /* Katakana -> Hiragana */
+        if (u >= 0x3041u && u <= 0x3096u) {
+            out[pos++] = (char)(0xE0u | (u >> 12));
+            out[pos++] = (char)(0x80u | ((u >> 6) & 0x3Fu));
+            out[pos++] = (char)(0x80u | (u & 0x3Fu));
+            has_kana = 1;
+            last_was_kana = 1;
+        } else if (u == 0x30FCu) {
+            if (last_was_kana) out[pos++] = '-';
+        } else if (u == '\'' || u == '^' || u == 0x2193u) {
+            if (has_kana && !has_acc) {
+                out[pos++] = '^';
+                has_acc = 1;
+            }
+            last_was_kana = 0;
+        } else if (u == '/' || u == ' ' || u == 0x3000u || u == 0x30FBu) {
+            out[pos++] = ' ';
+            has_kana = 0; has_acc = 0; last_was_kana = 0;
+        } else if (u == 0x3001u || u == ',' || u == '_' || u == 0xFF0Cu) {
+            out[pos++] = ',';
+            has_kana = 0; has_acc = 0; last_was_kana = 0;
+        } else if (u == 0x3002u || u == '.' || u == '!' || u == 0xFF01u || u == 0xFF0Eu) {
+            out[pos++] = '.';
+            has_kana = 0; has_acc = 0; last_was_kana = 0;
+        } else if (u == '?' || u == 0xFF1Fu) {
+            out[pos++] = '?';
+            has_kana = 0; has_acc = 0; last_was_kana = 0;
+        }
+    }
+    out[pos] = '\0';
+    return pos;
+}
+
+static int synthesize_koyori_x68k(const char *text, int upsample_2x, int stream_mode, int adpcm_mode, int half_mode, int g2p_mode) {
+    static char g2p_utf8[1024];
     init_weight_offsets();
+    if (g2p_mode > 0 || (g2p_mode == 0 && should_use_awa_g2p(text))) {
+        g2p_to_koyori_utf8(text, g2p_utf8, (int)sizeof(g2p_utf8));
+        text = g2p_utf8;
+    }
     if (!parse_text(text)) {
         printf("Error: unsupported character or too many phonemes.\n");
         return -1;
@@ -1377,21 +1450,23 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Pico for X68000 v1.5.1 (996B neural TTS, FULL 68k ASM + DMA stream)\n");
-    printf("Usage: koyori68k.x [options] [kana/romaji text]\n");
+    printf("Koyori-TTS Pico for X68000 v1.6.0 (996B neural TTS + awa-g2p + DMA stream)\n");
+    printf("Usage: koyori68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -stream   Real-time streaming playback via Linked-Chain ADPCM DMA\n");
     printf("  -half     32ms half-rate NN + response update (real-time on XVI 16MHz!)\n");
     printf("  -15k      Output 15.625 kHz ADPCM (2x midpoint-interpolated, default)\n");
     printf("  -7k       Output 7.8125 kHz ADPCM (native 1:1, half buffer)\n");
+    printf("  -g2p      Force awa-g2p (kanji + numbers + English -> kana)\n");
+    printf("  -raw      Disable awa-g2p (direct kana + '^' accent or Romaji)\n");
     printf("  -help     Show this help message\n");
     printf("Notes:\n");
-    printf("  Accepts Shift-JIS hiragana/katakana, UTF-8 kana, or Romaji.\n");
-    printf("  Use '^' for accent nucleus and space for accent phrase boundary.\n");
+    printf("  By default, Shift-JIS/UTF-8 kanji & digits automatically use awa-g2p\n");
+    printf("  (1,200 kanji), while pure kana ('^') & Romaji use the native parser.\n");
     printf("Examples:\n");
     printf("  koyori68k.x -stream -7k\n");
-    printf("  koyori68k.x -stream -half\n");
-    printf("  koyori68k.x -half -7k \"konnichiwa, koyori pi^ko desu.\"\n");
+    printf("  koyori68k.x -stream -half <SJIS kanji text>\n");
+    printf("  koyori68k.x -g2p -stream \"X68000\"\n");
 }
 
 int main(int argc, char **argv) {
@@ -1401,6 +1476,7 @@ int main(int argc, char **argv) {
     int adpcm_mode = 0x0403;
     int stream_mode = 0;
     int half_mode = 0;
+    int g2p_mode = 0; /* 0: auto, 1: force -g2p, -1: -raw */
     int i;
 
     for (i = 1; i < argc; i++) {
@@ -1420,17 +1496,23 @@ int main(int argc, char **argv) {
             stream_mode = 1;
         } else if (strcmp(argv[i], "-half") == 0 || strcmp(argv[i], "-fast") == 0) {
             half_mode = 1;
+        } else if (strcmp(argv[i], "-g2p") == 0 || strcmp(argv[i], "-awa") == 0) {
+            g2p_mode = 1;
+        } else if (strcmp(argv[i], "-raw") == 0 || strcmp(argv[i], "-nog2p") == 0) {
+            g2p_mode = -1;
         } else {
             text = argv[i];
         }
     }
 
-    printf("Koyori-TTS Pico for X68000 v1.5.1 (%d Hz ADPCM%s%s)\n",
-           sr, half_mode ? ", 32ms-half" : "", stream_mode ? ", DMA stream" : "");
+    int use_g2p = (g2p_mode > 0) || (g2p_mode == 0 && should_use_awa_g2p(text));
+    printf("Koyori-TTS Pico for X68000 v1.6.0 (%d Hz ADPCM%s%s%s)\n",
+           sr, use_g2p ? ", awa-g2p" : "", half_mode ? ", 32ms-half" : "",
+           stream_mode ? ", DMA stream" : "");
     init_weight_offsets();
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();
-    int frames = synthesize_koyori_x68k(text, upsample_2x, stream_mode, adpcm_mode, half_mode);
+    int frames = synthesize_koyori_x68k(text, upsample_2x, stream_mode, adpcm_mode, half_mode, g2p_mode);
     struct iocs_time t1 = _iocs_ontime();
     if (frames <= 0) return 1;
     int elapsed_cs = t1.sec - t0.sec;
@@ -1455,7 +1537,7 @@ int main(int argc, char **argv) {
     }
     printf("Finished.\n");
 #else
-    int frames = synthesize_koyori_x68k(text, upsample_2x, stream_mode, adpcm_mode, half_mode);
+    int frames = synthesize_koyori_x68k(text, upsample_2x, stream_mode, adpcm_mode, half_mode, g2p_mode);
     if (frames <= 0) return 1;
     printf("Synthesized %d frames (%lu ADPCM bytes)\n", frames, (unsigned long)g_adpcm.out_bytes);
     FILE *fp = fopen("out_koyori_x68k.pcm", "wb");

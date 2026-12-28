@@ -13,8 +13,8 @@
   - **25 MHz（X68000 Z / XVI OC）**: 無劣化・毎フレーム推論・15.625 kHz ADPCM でも **RTF 0.84×** で完全リアルタイム
   - **16 MHz（X68000 XVI 実機相当）**: `-half`（32 ms 更新）で 7.8125 kHz（**RTF 0.66×**）・15.625 kHz（**RTF 0.88×**）ともに完全リアルタイム
   - **10 MHz（初代 X68000 相当）**: `-half -7k` で **RTF 1.11×**（2.44 秒の音声を 2.73 秒で合成）
-- **極小バイナリ**: `koyori68k.x` 単体 **76.8 KB**（外部辞書・外部モデルファイル不要）
-- **Shift-JIS / UTF-8 / ローマ字 入力対応**: Human68k のコマンドラインから Shift-JIS のひらがな・カタカナ、またはローマ字をそのまま入力できます（`^` / `↓` でアクセント核、空白でアクセント句区切り）。
+- **極小バイナリ**: `koyori68k.x` 単体 **114.3 KB**（`awa-g2p` 1,200 漢字辞書込み、外部ファイル不要）
+- **Shift-JIS 漢字かな混じり文対応（`awa-g2p` 内蔵）**: 漢字・数字を含む文は自動で `awa-g2p`（25 MHz で 0.01 秒 / 10 MHz で 0.04 秒）によりアクセント付きかなへ変換して即発声。従来のかな＋`^`・ローマ字入力もそのまま使えます。
 - **MC68000 極限最適化**:
   - 32 KB 事前計算 `MUL_4B` LUT ＋ **6 並列レジスタ常駐 68k ASM 行列積**（`MULS.W` ゼロ、**22 クロック/MAC**）
   - 256B ミラー `LCOS` ＋キャリー分岐 `bcc` による **68k ASM 対数余弦変換**（`cosSum`）
@@ -25,14 +25,14 @@
 
 ## X68000 (Human68k) での使い方
 
-ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.5.1.x`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases) から入手できます。
+ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.6.0.x`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases) から入手できます。
 
 ```text
 C>koyori68k.x -help
 C>koyori68k.x
-C>koyori68k.x -stream
-C>koyori68k.x -stream -7k
-C>koyori68k.x -half -stream -7k "あしたわ しごと おさめです。"
+C>koyori68k.x -stream 明日は仕事おさめです。
+C>koyori68k.x -half -stream -7k 今日は2026年です。
+C>koyori68k.x -g2p -stream X68000
 C>koyori68k.x "konnichiwa, koyori pi^ko desu."
 ```
 
@@ -42,6 +42,8 @@ C>koyori68k.x "konnichiwa, koyori pi^ko desu."
 | `-half` | 32 ms 間隔（1フレームおき）の NN 推論＋応答更新モード（`-fast` も可、XVI 16 MHz でリアルタイム対応） |
 | `-15k` | 15.625 kHz ADPCM 出力（2倍中点補間、デフォルト） |
 | `-7k` | 7.8125 kHz ADPCM 出力（1:1 ネイティブ出力、高速・省バッファ） |
+| `-g2p` | `awa-g2p` を強制使用（英字・数字のカタカナ読み上げ等） |
+| `-raw` | `awa-g2p` を無効化（従来のかな＋`^`・ローマ字直接入力） |
 | `-help` | ヘルプ表示（`-h`, `--help`, `-?` も可） |
 
 ---
@@ -93,7 +95,7 @@ C>koyori68k.x "konnichiwa, koyori pi^ko desu."
 
 本リポジトリは [LICENSE.md](LICENSE.md) に従います：
 
-- **コード**: Apache License 2.0（[licenses/LICENSE](licenses/LICENSE), [NOTICE](NOTICE)）
+- **コード（`awa-g2p` 含む）**: Apache License 2.0（[licenses/LICENSE](licenses/LICENSE), [NOTICE](NOTICE)） — 漢字・英数 G2P は [awa-tts](https://github.com/sizumita/awa-tts) 由来
 - **音声モデル・`koyori_tables.h`・これらを含む実行ファイル**: [Koyori Model License 2.0](licenses/LICENSE-model.md) および [Koyori Voice Terms 1.0](licenses/speakers/koyori/NOTICE.md)
 - **生成音声（話者 Koyori）**: [Koyori Voice Terms 1.0](licenses/speakers/koyori/NOTICE.md)
 

@@ -3,13 +3,16 @@ Copyright 2026 niratama
 
 This product is a derivative of koyori-tts-pico-for-arduino (Copyright 2026 ksasao)
 and the Koyori-TTS Pico runtime (https://koyori.yosbase.dev/pico/), licensed under
-the Apache License 2.0.
+the Apache License 2.0. It also incorporates awa-g2p from awa-tts
+(https://github.com/sizumita/awa-tts, Apache License 2.0) for Shift-JIS/UTF-8
+kanji, number, and alphanumeric G2P conversion.
 Changes: ported the fixed-point C++ engine to C99 + MC68000 assembly for SHARP X68000
-(Human68k), added Shift-JIS (CP932) kana frontend, OKI MSM6258V 4-bit ADPCM encoder
-(7.8125 / 15.625 kHz), hardware Linked-Array-Chain DMA streaming (-stream), and an
-optional 32 ms half-rate inference/response mode (-half). In src/koyori_tables.h,
-the AVR-specific <avr/pgmspace.h> include was replaced with an empty PROGMEM macro
-without modifying any model weights or lookup values.
+(Human68k), added Shift-JIS (CP932) kana frontend, integrated awa-g2p (src/awa_g2p_sjis.h,
+src/awa_g2p_data.h), OKI MSM6258V 4-bit ADPCM encoder (7.8125 / 15.625 kHz), hardware
+Linked-Array-Chain DMA streaming (-stream), and an optional 32 ms half-rate
+inference/response mode (-half). In src/koyori_tables.h, the AVR-specific
+<avr/pgmspace.h> include was replaced with an empty PROGMEM macro without modifying
+any model weights or lookup values.
 The model data and generated speech are NOT covered by the Apache License.
 See LICENSE.md.
 
