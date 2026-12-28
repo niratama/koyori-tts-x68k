@@ -25,7 +25,7 @@
 
 ## X68000 (Human68k) での使い方
 
-ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.5.0.x`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases) から入手できます。
+ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.5.1.x`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases) から入手できます。
 
 ```text
 C>koyori68k.x -help

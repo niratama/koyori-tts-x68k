@@ -1377,7 +1377,7 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Pico for X68000 v1.5.0 (996B neural TTS, FULL 68k ASM + DMA stream)\n");
+    printf("Koyori-TTS Pico for X68000 v1.5.1 (996B neural TTS, FULL 68k ASM + DMA stream)\n");
     printf("Usage: koyori68k.x [options] [kana/romaji text]\n");
     printf("Options:\n");
     printf("  -stream   Real-time streaming playback via Linked-Chain ADPCM DMA\n");
@@ -1425,7 +1425,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("Koyori-TTS Pico for X68000 v1.5.0 (%d Hz ADPCM%s%s)\n",
+    printf("Koyori-TTS Pico for X68000 v1.5.1 (%d Hz ADPCM%s%s)\n",
            sr, half_mode ? ", 32ms-half" : "", stream_mode ? ", DMA stream" : "");
     init_weight_offsets();
 #ifdef __m68k__
