@@ -1,6 +1,6 @@
 # koyori-tts-x68k
 
-超軽量日本語ニューラル音声合成モデル **[Koyori-TTS Pico](https://koyori.yosbase.dev/pico/)（996 バイト）** を、**SHARP X68000（Human68k / MC68000 / OKI MSM6258V ADPCM）** 向けに移植・極限最適化した非公式ポートです。
+超軽量日本語音声合成モデル **[Koyori-TTS Pico](https://koyori.yosbase.dev/pico/)（996 B ニューラルモデル）** および **[Koyori-TTS Zero](https://github.com/yossy79/Koyori-TTS-Zero)（NN 推論 0 回・ネイティブ 16 kHz 決定木エンジン）** を、**SHARP X68000（Human68k / MC68000 / OKI MSM6258V ADPCM）** 向けに移植・極限最適化した非公式ポートです。
 
 計算方式は [ksasao/koyori-tts-pico-for-arduino](https://github.com/ksasao/koyori-tts-pico-for-arduino) および [ksasao/koyori-tts-pico-for-msx](https://github.com/ksasao/koyori-tts-pico-for-msx) をベースにしており、**浮動小数点・`<math.h>`・`malloc` ゼロ**の純 C ＋ **フル MC68000 アセンブリ**で実装しています。
 
@@ -9,11 +9,11 @@
 
 ## 特徴
 
-- **X68000 単体でリアルタイム・ストリーミング発声**: ハードウェア・リンクアレイチェイン DMA（`_iocs_adpcmlot`）により、発声開始 **0.12〜0.33 秒** で途切れなく喋り続けます（`Underruns: 0`）。
-  - **25 MHz（X68000 Z / XVI OC）**: 無劣化・毎フレーム推論・15.625 kHz ADPCM でも **RTF 0.84×** で完全リアルタイム
-  - **16 MHz（X68000 XVI 実機相当）**: `-half`（32 ms 更新）で 7.8125 kHz（**RTF 0.66×**）・15.625 kHz（**RTF 0.88×**）ともに完全リアルタイム
-  - **10 MHz（初代 X68000 相当）**: `-half -7k` で **RTF 1.11×**（2.44 秒の音声を 2.73 秒で合成）
-- **極小バイナリ**: `koyori68k.x` 単体 **119.6 KB**（`awa-g2p` 1,200 漢字辞書内蔵、単体動作可能）
+- **初代 X68000（10 MHz）から 25 MHz まで全機種でリアルタイム・ストリーミング発声**: ハードウェア・リンクアレイチェイン DMA（`_iocs_adpcmlot`）により、漢字かな混じり文でも途切れなく喋り続けます（`Underruns: 0`）。
+  - **10 MHz（初代 X68000 実機相当）**: **`-zero -7k -stream`**（8 kHz ネイティブ Zero エンジン）で **RTF 0.85×・開始遅延 0.16 秒・全 5 文 `Underruns: 0`** で完全リアルタイム達成！
+  - **16 MHz（X68000 XVI 実機相当）**: **`-zero -stream`**（15.625 kHz フルネイティブ）で **RTF 0.84×・開始 0.10 秒**、`-zero -7k` で **RTF 0.51×・開始 0.06 秒**（Pico `-half` でも 7.8k/15.6k ともにリアルタイム）
+  - **25 MHz（X68000 Z / XVI OC）**: **`-zero -stream`** で **RTF 0.56×・開始 0.07 秒**、`-zero -7k` で **RTF 0.33×・開始 0.04 秒**（Pico 無劣化 `-15k` でも **RTF 0.84×**）
+- **極小デュアルエンジン・バイナリ**: `koyori68k.x` 単体 **162.3 KB**（Pico + Zero 両エンジン ＋ `awa-g2p` 1,200 漢字辞書内蔵、単体動作可能）
 - **軽量外部拡張辞書 `DIC.DAT`（124.8 KB、FDD 対応・オンディスク検索）**: SudachiDict（Apache-2.0）由来の **6,964 熟語・動詞活用＋3,758 単漢字** を MC68000 ビッグエンディアン形式で収録。RAM 上へ全読み込みせず **3 KB 静的キャッシュ＋オンディスク二分探索（`fseek`/`fread`）** で検索するため、実機 2HD FDD でも高速に動作します（`--full` で約 329 KB フル版も生成可能）。
 - **Shift-JIS 漢字かな混じり文対応（`awa-g2p` 内蔵）**: 漢字・数字を含む文は自動で `awa-g2p`（25 MHz で 0.01 秒 / 10 MHz で 0.04 秒）によりアクセント付きかなへ変換して即発声。従来のかな＋`^`・ローマ字入力もそのまま使えます。
 - **MC68000 極限最適化**:
@@ -26,20 +26,21 @@
 
 ## X68000 (Human68k) での使い方
 
-ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.7.1.x` ＋ 外部辞書 `bin/DIC.DAT`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases) から入手できます。
+ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.8.6.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases) から入手できます。
 
 ```text
 C>koyori68k.x -help
-C>koyori68k.x
-C>koyori68k.x -half -stream 明日は仕事納めです。
+C>koyori68k.x -zero -7k -stream 明日は仕事納めです。
+C>koyori68k.x -zero -stream X68000は16MHzです。
+C>koyori68k.x -zero -stream とりあえずAndroidとかiPhoneとか
 C>koyori68k.x -half -stream 橋の端で、箸を拾った。
-C>koyori68k.x -half -stream -7k 今日は2026年です。
-C>koyori68k.x -half -g2p -stream X68000は16MHzです。
+C>koyori68k.x -zero -dicfile DIC_FULL.DAT -stream 今日は2026年です。
 C>koyori68k.x "konnichiwa, koyori pi^ko desu."
 ```
 
 | オプション | 説明 |
 |---|---|
+| `-zero` | **Koyori-TTS Zero エンジン**を使用（`-z` も可、0-NN 決定木・10 MHz `-7k` / 16 MHz `-15k` でリアルタイム！） |
 | `-stream` | リンクアレイチェイン DMA（`_iocs_adpcmlot`）によるリアルタイム・ストリーミング再生（`-rt` も可） |
 | `-half` | 32 ms 間隔（1フレームおき）の NN 推論＋応答更新モード（`-fast` も可、XVI 16 MHz でリアルタイム対応） |
 | `-15k` | 15.625 kHz ADPCM 出力（2倍中点補間、デフォルト） |
@@ -53,7 +54,18 @@ C>koyori68k.x "konnichiwa, koyori pi^ko desu."
 
 ## 実測ベンチマーク（XM6 / 100% 速度）
 
-### 1. クロック別リアルタイム性能（`v1.5.0`）
+### 1. Koyori-TTS Zero モード（`-zero`, `v1.8.6`）
+
+| クロック | モード | デフォルト文 (2.24s) | `-stream` 開始遅延 | 長文 5.88s (`-stream`) |
+|---|---|---:|---:|---|
+| **25 MHz**（Z / XVI OC） | `-zero -15k`（フル 16 kHz） | **1.26s (RTF 0.56×)** | **0.07s** | **Underruns: 0** |
+| **25 MHz**（Z / XVI OC） | `-zero -7k`（8 kHz ネイティブ） | **0.76s (RTF 0.33×)** | **0.04s** | **Underruns: 0** |
+| **16 MHz**（XVI 実機） | `-zero -15k`（フル 16 kHz） | **1.89s (RTF 0.84×)** | **0.10s** | **Underruns: 0** |
+| **16 MHz**（XVI 実機） | `-zero -7k`（8 kHz ネイティブ） | **1.15s (RTF 0.51×)** | **0.06s** | **Underruns: 0** |
+| **10 MHz**（初代機） | **`-zero -7k`**（8 kHz ネイティブ） | **1.92s (RTF 0.85×)** | **0.16s** | **Underruns: 0**（全5文） |
+| **10 MHz**（初代機） | `-zero -15k`（フル 16 kHz） | 3.17s (RTF 1.41×) | 0.17s | （バッチ再生推奨） |
+
+### 2. Koyori-TTS Pico モード（`v1.5.0`）
 
 測定例文：
 - デフォルト文：`こんにちわ、こより ぴ^こです。`（153 フレーム / 2.44 秒）
