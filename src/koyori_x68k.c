@@ -938,11 +938,19 @@ typedef struct {
 
 static RenderState g_rs;
 
-static void render_one_frame(void) {
-    spectrum();
-    maxLevel = 0;
-    int v = response(specV, respV, 1);
-    int u = response(specU, respU, 2);
+static void render_one_frame(int reuse_resp, int *last_v, int *last_u) {
+    int v, u;
+    if (!reuse_resp) {
+        spectrum();
+        maxLevel = 0;
+        v = response(specV, respV, 1);
+        u = response(specU, respU, 2);
+        *last_v = v;
+        *last_u = u;
+    } else {
+        v = *last_v;
+        u = *last_u;
+    }
     if (g_rs.frames > 0) {
         emit_ring_samples((uint8_t)(g_rs.start - 128), 128, g_rs.upsample_2x);
 #ifdef __m68k__
@@ -1015,8 +1023,7 @@ static int synthesize_koyori_x68k(const char *text, int upsample_2x, int stream_
 #endif
 
     uint8_t idx = 0, hop = 1, dur = 0;
-    int16_t acc_prev[24], acc_cur[24];
-    int step_cnt = 0, has_pending = 0;
+    int last_v = 0, last_u = 0;
 
     for (;;) {
         while (hop >= dur) {
@@ -1028,34 +1035,15 @@ static int synthesize_koyori_x68k(const char *text, int upsample_2x, int stream_
             net(idx, 32);
             dur = DURT[(acc[0] >> 7) + 256];
         }
-        if (!half_mode) {
+        if (!half_mode || (g_rs.frames & 1) == 0) {
             net(idx, (uint8_t)(((uint16_t)hop * 64 + 32) / dur));
-            render_one_frame();
+            render_one_frame(0, &last_v, &last_u);
         } else {
-            if ((step_cnt & 1) == 0) {
-                net(idx, (uint8_t)(((uint16_t)hop * 64 + 32) / dur));
-                memcpy(acc_cur, acc, sizeof acc_cur);
-                if (has_pending) {
-                    int k;
-                    for (k = 0; k < 24; k++) acc[k] = (int16_t)((acc_prev[k] + acc_cur[k]) >> 1);
-                    render_one_frame();
-                    has_pending = 0;
-                }
-                memcpy(acc, acc_cur, sizeof acc_cur);
-                render_one_frame();
-                memcpy(acc_prev, acc_cur, sizeof acc_prev);
-            } else {
-                has_pending = 1;
-            }
-            step_cnt++;
+            render_one_frame(1, &last_v, &last_u);
         }
         hop = (uint8_t)(hop + 3);
     }
 done:
-    if (half_mode && has_pending) {
-        memcpy(acc, acc_prev, sizeof acc_prev);
-        render_one_frame();
-    }
     if (g_rs.frames > 0) {
         emit_ring_samples((uint8_t)(g_rs.start - 128), 128, upsample_2x);
         emit_ring_samples((uint8_t)g_rs.start, 57, upsample_2x);
@@ -1099,11 +1087,11 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Pico for X68000 v1.4.0 (996B neural TTS, 6-wide ASM + DMA stream)\n");
+    printf("Koyori-TTS Pico for X68000 v1.4.1 (996B neural TTS, 6-wide ASM + DMA stream)\n");
     printf("Usage: koyori68k.x [options] [kana/romaji text]\n");
     printf("Options:\n");
     printf("  -stream   Real-time streaming playback via Linked-Chain ADPCM DMA\n");
-    printf("  -half     MSX-style every-other-frame NN inference + interpolation (faster!)\n");
+    printf("  -half     32ms half-rate NN + response update (real-time on XVI 16MHz!)\n");
     printf("  -15k      Output 15.625 kHz ADPCM (2x midpoint-interpolated, default)\n");
     printf("  -7k       Output 7.8125 kHz ADPCM (native 1:1, half buffer)\n");
     printf("  -help     Show this help message\n");
@@ -1147,8 +1135,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("Koyori-TTS Pico for X68000 v1.4.0 (%d Hz ADPCM%s%s)\n",
-           sr, half_mode ? ", half-NN" : "", stream_mode ? ", DMA stream" : "");
+    printf("Koyori-TTS Pico for X68000 v1.4.1 (%d Hz ADPCM%s%s)\n",
+           sr, half_mode ? ", 32ms-half" : "", stream_mode ? ", DMA stream" : "");
     init_weight_offsets();
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();
