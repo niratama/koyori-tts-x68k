@@ -24,6 +24,8 @@ enum { Z_PAUSE = 3, Z_EOS = 255, Z_MASK = 63, Z_ACCENT = 64, Z_NUCLEUS = 128 };
 #ifndef Z_GAP
 #define Z_GAP 16
 #endif
+#define Z_VR8 24
+#define Z_UR8 10
 
 static const uint8_t z_vowel[] = {4,15,33,9,23,1,26,0};
 static const uint8_t z_row_c[] = {0,5,6,7,8,10,11,12,13,14,16,17,18,19,20,21,22,24,25,27,28,29,30,31,32,34,35,36};
@@ -298,31 +300,6 @@ static inline int16_t z_scale_q7_to_s12(int16_t x) {
     if (s > 2047) s = 2047;
     else if (s < -2047) s = -2047;
     return s;
-}
-
-static void z_emit_sample(void) {
-    int16_t x = z_ring[z_cursor];
-    z_ring[z_cursor++] = 0;
-
-    if (z_skip_lead) {
-        if (x > -16 && x < 16) return;
-        z_skip_lead = 0;
-    }
-
-    int16_t s = z_scale_q7_to_s12(x);
-    if (z_upsample_2x) {
-        z_adpcm_push(s);
-    } else {
-        if (!z_decim_phase) {
-            z_decim_prev = s;
-            z_decim_phase = 1;
-        } else {
-            z_adpcm_push((int16_t)((z_decim_prev + s) >> 1));
-            z_decim_phase = 0;
-        }
-    }
-    z_samples++;
-    if ((z_samples & 255U) == 0) z_flush_dma_chunk();
 }
 
 /* Batch register-resident 68000 ASM ADPCM encoder for n_pairs (2*n_pairs Q7 samples -> n_pairs ADPCM bytes) */
@@ -628,9 +605,110 @@ static __attribute__((noinline)) void z_build_buf(const int8_t *u, const int8_t 
 #endif
 }
 
-/* Stamp symmetric shift==0 impulse buf[0..n-1] into linearized z_ring[512] (NEVER wraps!) */
-static __attribute__((noinline)) void z_add_sym0(const int16_t *buf, int n, uint8_t negate) {
-    uint16_t right = (uint16_t)(z_cursor + VR + 1);
+/* Build decimated (stride-2) scaled impulse buf[0..n-1] for 8 kHz native Zero (-7k) */
+static __attribute__((noinline)) void z_build_buf_s2(const int8_t *u, const int8_t *v, uint8_t ga, uint8_t gb,
+                                                     int n, int is_noise, int16_t *buf) {
+#ifdef __m68k__
+    int16_t cnt = (int16_t)(n - 1);
+    if (u == v || gb == 0 || ga == 0) {
+        const int8_t *src = (ga == 0 && u != v) ? v : u;
+        int16_t g = (u == v) ? (int16_t)((int16_t)ga + (int16_t)gb) : (int16_t)((gb == 0) ? ga : gb);
+        if (is_noise) {
+            __asm__ __volatile__ (
+                "1:\n\t"
+                "move.b  (%0),%%d0\n\t"
+                "addq.l  #2,%0\n\t"
+                "ext.w   %%d0\n\t"
+                "muls.w  %3,%%d0\n\t"
+                "addq.w  #4,%%d0\n\t"
+                "asr.w   #3,%%d0\n\t"
+                "move.w  %%d0,(%1)+\n\t"
+                "dbra    %2,1b\n\t"
+                : "+a"(src), "+a"(buf), "+d"(cnt)
+                : "d"(g)
+                : "d0", "cc", "memory"
+            );
+        } else {
+            __asm__ __volatile__ (
+                "1:\n\t"
+                "move.b  (%0),%%d0\n\t"
+                "addq.l  #2,%0\n\t"
+                "ext.w   %%d0\n\t"
+                "muls.w  %3,%%d0\n\t"
+                "move.w  %%d0,(%1)+\n\t"
+                "dbra    %2,1b\n\t"
+                : "+a"(src), "+a"(buf), "+d"(cnt)
+                : "d"(g)
+                : "d0", "cc", "memory"
+            );
+        }
+    } else {
+        int16_t g0 = (int16_t)ga, g1 = (int16_t)gb;
+        if (is_noise) {
+            __asm__ __volatile__ (
+                "1:\n\t"
+                "move.b  (%0),%%d0\n\t"
+                "addq.l  #2,%0\n\t"
+                "ext.w   %%d0\n\t"
+                "muls.w  %4,%%d0\n\t"
+                "move.b  (%1),%%d1\n\t"
+                "addq.l  #2,%1\n\t"
+                "ext.w   %%d1\n\t"
+                "muls.w  %5,%%d1\n\t"
+                "add.w   %%d1,%%d0\n\t"
+                "addq.w  #4,%%d0\n\t"
+                "asr.w   #3,%%d0\n\t"
+                "move.w  %%d0,(%2)+\n\t"
+                "dbra    %3,1b\n\t"
+                : "+a"(u), "+a"(v), "+a"(buf), "+d"(cnt)
+                : "d"(g0), "d"(g1)
+                : "d0", "d1", "cc", "memory"
+            );
+        } else {
+            __asm__ __volatile__ (
+                "1:\n\t"
+                "move.b  (%0),%%d0\n\t"
+                "addq.l  #2,%0\n\t"
+                "ext.w   %%d0\n\t"
+                "muls.w  %4,%%d0\n\t"
+                "move.b  (%1),%%d1\n\t"
+                "addq.l  #2,%1\n\t"
+                "ext.w   %%d1\n\t"
+                "muls.w  %5,%%d1\n\t"
+                "add.w   %%d1,%%d0\n\t"
+                "move.w  %%d0,(%2)+\n\t"
+                "dbra    %3,1b\n\t"
+                : "+a"(u), "+a"(v), "+a"(buf), "+d"(cnt)
+                : "d"(g0), "d"(g1)
+                : "d0", "d1", "cc", "memory"
+            );
+        }
+    }
+#else
+    int i;
+    if (u == v) {
+        int16_t g = (int16_t)ga + (int16_t)gb;
+        if (is_noise) for (i = 0; i < n; i++) buf[i] = (int16_t)(((int16_t)u[i * 2] * g + 4) >> 3);
+        else          for (i = 0; i < n; i++) buf[i] = (int16_t)((int16_t)u[i * 2] * g);
+    } else if (gb == 0) {
+        int16_t g = (int16_t)ga;
+        if (is_noise) for (i = 0; i < n; i++) buf[i] = (int16_t)(((int16_t)u[i * 2] * g + 4) >> 3);
+        else          for (i = 0; i < n; i++) buf[i] = (int16_t)((int16_t)u[i * 2] * g);
+    } else if (ga == 0) {
+        int16_t g = (int16_t)gb;
+        if (is_noise) for (i = 0; i < n; i++) buf[i] = (int16_t)(((int16_t)v[i * 2] * g + 4) >> 3);
+        else          for (i = 0; i < n; i++) buf[i] = (int16_t)((int16_t)v[i * 2] * g);
+    } else {
+        int16_t g0 = (int16_t)ga, g1 = (int16_t)gb;
+        if (is_noise) for (i = 0; i < n; i++) buf[i] = (int16_t)(((int16_t)u[i * 2] * g0 + (int16_t)v[i * 2] * g1 + 4) >> 3);
+        else          for (i = 0; i < n; i++) buf[i] = (int16_t)((int16_t)u[i * 2] * g0 + (int16_t)v[i * 2] * g1);
+    }
+#endif
+}
+
+/* Stamp symmetric shift==0 impulse buf[0..n-1] at center offset rad into linearized z_ring[512] */
+static __attribute__((noinline)) void z_add_sym0_at(const int16_t *buf, int n, int rad, uint8_t negate) {
+    uint16_t right = (uint16_t)(z_cursor + rad + 1);
     uint16_t left = (uint16_t)(right - 1);
 #ifdef __m68k__
     int16_t *pl = z_ring + left + 1; /* pre-decrement -(a2) hits left, left-1, ... */
@@ -718,27 +796,30 @@ static __attribute__((noinline)) void z_add_sym0(const int16_t *buf, int n, uint
 #endif
 }
 
-/* Stamp periodic impulse into linearized z_ring[512] (100% 68000 ASM, NEVER wraps!) */
-static __attribute__((noinline)) void z_stamp_periodic(const uint8_t *a, const uint8_t *b, uint8_t mix, uint8_t shift) {
+/* Stamp periodic impulse into linearized z_ring[512] (rad = VR for 16kHz, Z_VR8 for 8kHz native) */
+static __attribute__((noinline)) void z_stamp_periodic_ex(const uint8_t *a, const uint8_t *b, uint8_t mix,
+                                                          uint8_t shift, int is_8k) {
     uint8_t ga = z_scaled(a[2], (uint8_t)(128 - mix));
     uint8_t gb = z_scaled(b[2], mix);
     if (!(ga | gb)) return;
     int16_t pbuf[VR + 1];
     const int8_t *u = (const int8_t *)(periodic + (uint16_t)a[0] * (VR + 1));
     const int8_t *v = (const int8_t *)(periodic + (uint16_t)b[0] * (VR + 1));
-    z_build_buf(u, v, ga, gb, VR + 1, 0, pbuf);
+    int rad = is_8k ? Z_VR8 : VR;
+    if (is_8k) z_build_buf_s2(u, v, ga, gb, Z_VR8 + 1, 0, pbuf);
+    else       z_build_buf(u, v, ga, gb, VR + 1, 0, pbuf);
     if (shift == 0) {
-        z_add_sym0(pbuf, VR + 1, 0);
+        z_add_sym0_at(pbuf, rad + 1, rad, 0);
         return;
     }
-    uint16_t right = (uint16_t)(z_cursor + VR + 1);
+    uint16_t right = (uint16_t)(z_cursor + rad + 1);
     uint16_t left = (uint16_t)(right - 1);
 #ifdef __m68k__
     int16_t *pl = z_ring + left + 1;
     int16_t *pr = z_ring + right;
     const int16_t *pb = pbuf + 1;
     int16_t last = pbuf[0];
-    int16_t cnt = (int16_t)(VR - 1);
+    int16_t cnt = (int16_t)(rad - 1);
     if (shift == 1) {
         __asm__ __volatile__ (
             "1:\n\t"
@@ -872,7 +953,7 @@ static __attribute__((noinline)) void z_stamp_periodic(const uint8_t *a, const u
 #else
     int16_t last = pbuf[0];
     int i;
-    for (i = 1; i <= VR; ++i) {
+    for (i = 1; i <= rad; ++i) {
         int16_t val = pbuf[i];
         int16_t q = (int16_t)((last - val + 2) >> 2);
         int16_t d = (shift == 1) ? q : (shift == 2) ? (int16_t)(q + q) : (shift == 3) ? (int16_t)(q + q + q) : (int16_t)(q << 2);
@@ -887,7 +968,71 @@ static __attribute__((noinline)) void z_stamp_periodic(const uint8_t *a, const u
 #endif
 }
 
+/* 8 kHz native Zero synthesis step (16 samples / 2ms -> 8 ADPCM bytes, ~2x faster for 10 MHz X68000!) */
+static __attribute__((noinline)) void z_sound_8k(const uint8_t *a, const uint8_t *b, uint8_t mix) {
+    uint16_t pitch2 = (uint16_t)(((uint16_t)((z_pitch_q4 + 8) >> 4)) << 1);
+    uint8_t ga_n = z_scaled(a[3], (uint8_t)(128 - mix));
+    uint8_t gb_n = z_scaled(b[3], mix);
+    int16_t nbuf[Z_UR8 + 1];
+    int has_noise = (ga_n | gb_n) != 0;
+    if (has_noise) {
+        const int8_t *un = (const int8_t *)(aperiodic + (uint16_t)a[1] * (UR + 1));
+        const int8_t *vn = (const int8_t *)(aperiodic + (uint16_t)b[1] * (UR + 1));
+        z_build_buf_s2(un, vn, ga_n, gb_n, Z_UR8 + 1, 1, nbuf);
+    }
+
+    uint16_t c0 = z_cursor;
+    uint8_t j, i;
+    for (j = 0; j < 16; j = (uint8_t)(j + 8)) {
+        z_seed ^= (uint16_t)(z_seed << 7);
+        z_seed ^= (uint16_t)(z_seed >> 9);
+        z_seed ^= (uint16_t)(z_seed << 8);
+        uint8_t at = (uint8_t)(z_seed & 7);
+        uint8_t neg = (uint8_t)((z_seed >> 8) & 1);
+        for (i = 0; i < 8; ++i) {
+            if (i == at && has_noise) z_add_sym0_at(nbuf, Z_UR8 + 1, Z_VR8, neg);
+            z_phase = (uint16_t)(z_phase + pitch2);
+            if (z_phase >= 8192) {
+                z_phase = (uint16_t)(z_phase - 8192);
+                uint16_t rem = (uint16_t)((z_phase << 2) + (pitch2 >> 1));
+                uint8_t shift = 0;
+                while (rem >= pitch2 && shift < 4) { rem = (uint16_t)(rem - pitch2); shift++; }
+                z_stamp_periodic_ex(a, b, mix, shift, 1);
+            }
+            z_cursor++;
+        }
+    }
+
+    const int16_t *sbuf = z_ring + c0;
+    if (!z_skip_lead && !g_adpcm.nibble_hi && g_adpcm.out_bytes + 8 <= ADPCM_BUF_SIZE) {
+        z_adpcm_enc_pairs_68k(sbuf, g_adpcm.buf + g_adpcm.out_bytes, 8, &g_adpcm.est, &g_adpcm.step_idx);
+        g_adpcm.out_bytes += 8;
+        z_samples += 16;
+    } else {
+        uint8_t out_k;
+        for (out_k = 0; out_k < 16; out_k++) {
+            int16_t x = sbuf[out_k];
+            if (z_skip_lead) {
+                if (x > -16 && x < 16) continue;
+                if ((out_k & 1) != 0) { z_adpcm_push(0); z_samples++; }
+                z_skip_lead = 0;
+            }
+            z_adpcm_push(z_scale_q7_to_s12(x));
+            z_samples++;
+        }
+        if (!z_skip_lead && g_adpcm.nibble_hi) z_adpcm_push(0);
+    }
+
+    if (z_cursor >= 256) {
+        memcpy(z_ring, z_ring + 256, 64 * sizeof(int16_t));
+        memset(z_ring + 64, 0, 256 * sizeof(int16_t));
+        z_cursor = (uint16_t)(z_cursor - 256);
+    }
+    z_flush_dma_chunk();
+}
+
 static __attribute__((noinline)) void z_sound(const uint8_t *a, const uint8_t *b, uint8_t mix) {
+    if (!z_upsample_2x) { z_sound_8k(a, b, mix); return; }
     uint8_t pitch = (uint8_t)((z_pitch_q4 + 8) >> 4);
     uint8_t ga_n = z_scaled(a[3], (uint8_t)(128 - mix));
     uint8_t gb_n = z_scaled(b[3], mix);
@@ -908,14 +1053,14 @@ static __attribute__((noinline)) void z_sound(const uint8_t *a, const uint8_t *b
         uint8_t at = (uint8_t)(z_seed & (Z_GAP - 1));
         uint8_t neg = (uint8_t)((z_seed >> 8) & 1);
         for (i = 0; i < Z_GAP; ++i) {
-            if (i == at && has_noise) z_add_sym0(nbuf, UR + 1, neg);
+            if (i == at && has_noise) z_add_sym0_at(nbuf, UR + 1, VR, neg);
             z_phase = (uint16_t)(z_phase + pitch);
             if (z_phase >= 8192) {
                 z_phase = (uint16_t)(z_phase - 8192);
                 uint16_t rem = (uint16_t)((z_phase << 2) + (pitch >> 1));
                 uint8_t shift = 0;
                 while (rem >= pitch && shift < 4) { rem = (uint16_t)(rem - pitch); shift++; }
-                z_stamp_periodic(a, b, mix, shift);
+                z_stamp_periodic_ex(a, b, mix, shift, 0);
             }
             z_cursor++;
         }
@@ -1105,7 +1250,15 @@ z_parsed_ok:
         z_context[2 * WINDOW] = z_next_phone(&finished);
         if (finished) pending--;
     }
-    for (j = 0; j < 2 * VR + 1; ++j) z_emit_sample();
+    uint8_t tail_n = upsample_2x ? (uint8_t)(2 * VR + 1) : (uint8_t)(2 * Z_VR8 + 1);
+    for (j = 0; j < tail_n; ++j) {
+        int16_t x = z_ring[z_cursor];
+        z_ring[z_cursor++] = 0;
+        if (!z_skip_lead) {
+            z_adpcm_push(z_scale_q7_to_s12(x));
+            z_samples++;
+        }
+    }
     adpcm_flush(&g_adpcm);
 
 #ifdef __m68k__
@@ -1135,8 +1288,8 @@ z_parsed_ok:
         }
     }
 #endif
-    /* Return equivalent 16ms frame count (256 samples @ 16kHz = 16ms) for unified stats */
-    return (int)((z_samples + 128U) >> 8);
+    /* Return equivalent 16ms frame count (256 samples @ 16kHz, 128 @ 8kHz = 16ms) */
+    return upsample_2x ? (int)((z_samples + 128U) >> 8) : (int)((z_samples + 64U) >> 7);
 }
 
 #endif /* KOYORI_ZERO_H */
