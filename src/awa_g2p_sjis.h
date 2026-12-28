@@ -115,7 +115,53 @@ static int g2p_emit_yoon(char c, int v, uint32_t *out, int *n, int max_n) {
     return 1;
 }
 
-static void g2p_ascii_to_kata(const char *orig, int len, uint32_t *out, int *on, int max_n) {
+/* Match common units (if after_num==0, only unambiguous tech units like MHz/kHz/KB) */
+static int g2p_try_unit(const char *orig, int len, int after_num, uint32_t *out, int *on, int max_n) {
+    static const struct { const char *u; uint8_t need_num; uint16_t r[9]; } UNITS[] = {
+        {"hz",   0, {0x30D8,0x30EB,0x30C4,0}},                                     /* ヘルツ */
+        {"khz",  0, {0x30AD,0x30ED,0x30D8,0x30EB,0x30C4,0}},                       /* キロヘルツ */
+        {"mhz",  0, {0x30E1,0x30AC,0x30D8,0x30EB,0x30C4,0}},                       /* メガヘルツ */
+        {"ghz",  0, {0x30AE,0x30AC,0x30D8,0x30EB,0x30C4,0}},                       /* ギガヘルツ */
+        {"kb",   0, {0x30AD,0x30ED,0x30D0,0x30A4,0x30C8,0}},                       /* キロバイト */
+        {"mb",   0, {0x30E1,0x30AC,0x30D0,0x30A4,0x30C8,0}},                       /* メガバイト */
+        {"gb",   0, {0x30AE,0x30AC,0x30D0,0x30A4,0x30C8,0}},                       /* ギガバイト */
+        {"tb",   0, {0x30C6,0x30E9,0x30D0,0x30A4,0x30C8,0}},                       /* テラバイト */
+        {"bps",  0, {0x30D3,0x30FC,0x30D4,0x30FC,0x30A8,0x30B9,0}},                /* ビーピーエス */
+        {"kbps", 0, {0x30AD,0x30ED,0x30D3,0x30FC,0x30D4,0x30FC,0x30A8,0x30B9,0}},  /* キロビーピーエス */
+        {"mbps", 0, {0x30E1,0x30AC,0x30D3,0x30FC,0x30D4,0x30FC,0x30A8,0x30B9,0}},  /* メガビーピーエス */
+        {"fps",  0, {0x30A8,0x30D5,0x30D4,0x30FC,0x30A8,0x30B9,0}},                /* エフピーエス */
+        {"db",   0, {0x30C7,0x30B7,0x30D9,0x30EB,0}},                              /* デシベル */
+        {"ms",   1, {0x30DF,0x30EA,0x30D3,0x30E7,0x30A6,0}},                       /* ミリビョウ */
+        {"mm",   1, {0x30DF,0x30EA,0x30E1,0x30FC,0x30C8,0x30EB,0}},                /* ミリメートル */
+        {"cm",   1, {0x30BB,0x30F3,0x30C1,0x30E1,0x30FC,0x30C8,0x30EB,0}},         /* センチメートル */
+        {"km",   1, {0x30AD,0x30ED,0x30E1,0x30FC,0x30C8,0x30EB,0}},                /* キロメートル */
+        {"mg",   1, {0x30DF,0x30EA,0x30B0,0x30E9,0x30E0,0}},                       /* ミリグラム */
+        {"kg",   1, {0x30AD,0x30ED,0x30B0,0x30E9,0x30E0,0}},                       /* キログラム */
+        {"ml",   1, {0x30DF,0x30EA,0x30EA,0x30C3,0x30C8,0x30EB,0}},                /* ミリリットル */
+        {"m",    1, {0x30E1,0x30FC,0x30C8,0x30EB,0}},                              /* メートル */
+        {"g",    1, {0x30B0,0x30E9,0x30E0,0}},                                     /* グラム */
+        {"l",    1, {0x30EA,0x30C3,0x30C8,0x30EB,0}},                              /* リットル */
+        {"w",    1, {0x30EF,0x30C3,0x30C8,0}},                                     /* ワット */
+        {"v",    1, {0x30DC,0x30EB,0x30C8,0}},                                     /* ボルト */
+        {"a",    1, {0x30A2,0x30F3,0x30DA,0x30A2,0}},                              /* アンペア */
+    };
+    if (len < 1 || len > 4) return 0;
+    char lw[6];
+    int i;
+    for (i = 0; i < len; i++) lw[i] = g2p_tolower((uint8_t)orig[i]);
+    lw[len] = '\0';
+    for (i = 0; i < (int)(sizeof(UNITS) / sizeof(UNITS[0])); i++) {
+        if (UNITS[i].need_num && !after_num) continue;
+        if (strcmp(lw, UNITS[i].u) == 0) {
+            g2p_push_u16_str(out, on, max_n, UNITS[i].r);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void g2p_ascii_to_kata(const char *orig, int len, int after_num, uint32_t *out, int *on, int max_n) {
+    if (g2p_try_unit(orig, len, after_num, out, on, max_n)) return;
     static const uint16_t ALPHA_SPELL[26][6] = {
         {0x30A8,0x30FC,0},{0x30D3,0x30FC,0},{0x30B7,0x30FC,0},{0x30C7,0x30A3,0x30FC,0},{0x30A4,0x30FC,0},
         {0x30A8,0x30D5,0},{0x30B8,0x30FC,0},{0x30A8,0x30A4,0x30C1,0},{0x30A2,0x30A4,0},{0x30B8,0x30A7,0x30FC,0},
@@ -393,6 +439,42 @@ static int awa_g2p_convert_cp_ex(const char *input, uint32_t *out_cp, int max_ou
                 j++;
                 while (j < raw_n && raw[j] >= '0' && raw[j] <= '9') { g2p_push_u16_str(s, &sn, G2P_MAX_CP, DIG_K[raw[j] - '0']); j++; }
             }
+            /* Counter kanji immediately after digits (works even without DIC.DAT, e.g. 2026年 -> ネン) */
+            if (j < raw_n && g2p_is_kanji(raw[j])) {
+                static const struct { uint16_t k; uint16_t r[4]; } CNT[] = {
+                    {0x5E74, {0x30CD,0x30F3,0}},        /* 年 -> ネン */
+                    {0x6708, {0x30AC,0x30C4,0}},        /* 月 -> ガツ */
+                    {0x65E5, {0x30CB,0x30C1,0}},        /* 日 -> ニチ */
+                    {0x6642, {0x30B8,0}},               /* 時 -> ジ */
+                    {0x5206, {0x30D5,0x30F3,0}},        /* 分 -> フン */
+                    {0x79D2, {0x30D3,0x30E7,0x30A6,0}}, /* 秒 -> ビョウ */
+                    {0x5186, {0x30A8,0x30F3,0}},        /* 円 -> エン */
+                    {0x4EBA, {0x30CB,0x30F3,0}},        /* 人 -> ニン */
+                    {0x56DE, {0x30AB,0x30A4,0}},        /* 回 -> カイ */
+                    {0x500B, {0x30B3,0}},               /* 個 -> コ */
+                    {0x679A, {0x30DE,0x30A4,0}},        /* 枚 -> マイ */
+                    {0x672C, {0x30DB,0x30F3,0}},        /* 本 -> ホン */
+                    {0x6B73, {0x30B5,0x30A4,0}},        /* 歳 -> サイ */
+                    {0x756A, {0x30D0,0x30F3,0}},        /* 番 -> バン */
+                };
+                int ci;
+                for (ci = 0; ci < (int)(sizeof(CNT) / sizeof(CNT[0])); ci++) {
+                    if (CNT[ci].k == raw[j]) {
+                        g2p_push_u16_str(s, &sn, G2P_MAX_CP, CNT[ci].r);
+                        j++;
+                        break;
+                    }
+                }
+            } else if (j < raw_n && g2p_is_alpha(raw[j])) {
+                int k = j;
+                while (k < raw_n && g2p_is_alpha(raw[k])) k++;
+                char ubuf[8];
+                int ulen = k - j, ui;
+                if (ulen <= 4) {
+                    for (ui = 0; ui < ulen; ui++) ubuf[ui] = (char)raw[j + ui];
+                    if (g2p_try_unit(ubuf, ulen, 1, s, &sn, G2P_MAX_CP)) j = k;
+                }
+            }
             i = j; continue;
         }
         if (g2p_is_alpha(c)) {
@@ -401,7 +483,7 @@ static int awa_g2p_convert_cp_ex(const char *input, uint32_t *out_cp, int max_ou
             char buf[64];
             int k, n = (j - i < 63) ? (j - i) : 63;
             for (k = 0; k < n; k++) buf[k] = (char)raw[i + k];
-            g2p_ascii_to_kata(buf, n, s, &sn, G2P_MAX_CP);
+            g2p_ascii_to_kata(buf, n, 0, s, &sn, G2P_MAX_CP);
             if (j + 1 < raw_n && (raw[j] == ' ' || raw[j] == '-') && g2p_is_alpha(raw[j + 1])) {
                 g2p_push_cp(s, &sn, G2P_MAX_CP, '/'); j++;
             }

@@ -249,7 +249,7 @@ static int dic_preprocess_sjis(const char *in, char *out, int max_out) {
                 { 0x8CC2, {1, 19} },         /* 個 -> コ */
                 { 0x9687, {2, 62, 4} },      /* 枚 -> マイ */
                 { 0x967B, {2, 59, 83} },     /* 本 -> ホン */
-                { 0x8DD0, {2, 21, 4} },      /* 歳 -> サイ */
+                { 0x8DCE, {2, 21, 4} },      /* 歳 -> サイ */
                 { 0x94D4, {2, 48, 83} },     /* 番 -> バン */
             };
             uint16_t code = (uint16_t)(((uint16_t)c0 << 8) | c1);

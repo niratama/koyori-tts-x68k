@@ -1282,28 +1282,39 @@ static void render_one_frame(int reuse_resp, int *last_v, int *last_u) {
     g_rs.frames++;
 }
 
-/* Auto-detect whether text needs awa-g2p (contains kanji or digits) */
+/* Auto-detect whether text needs awa-g2p (kanji, digits, mixed kana+ASCII, or English words) */
 static int should_use_awa_g2p(const char *text) {
     const uint8_t *s = (const uint8_t *)text;
+    int has_kana = 0, has_alpha = 0, has_upper = 0, has_non_romaji = 0, has_accent = 0;
     while (*s) {
         uint8_t c = s[0];
         if (c < 0x80) {
             if (c >= '0' && c <= '9') return 1;
+            if (c == '^') has_accent = 1;
+            else if (c >= 'A' && c <= 'Z') { has_alpha = 1; has_upper = 1; }
+            else if (c >= 'a' && c <= 'z') {
+                has_alpha = 1;
+                if (c == 'l' || c == 'v' || c == 'q' || c == 'x') has_non_romaji = 1;
+            }
             s++;
             continue;
         }
         if ((c & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
             uint16_t u = (uint16_t)(((uint16_t)(c & 15) << 12) | ((uint16_t)(s[1] & 63) << 6) | (s[2] & 63));
-            if ((u >= 0x4E00 && u <= 0x9FFF) || u == 0x3005 || (u >= 0xFF10 && u <= 0xFF19)) return 1;
+            if ((u >= 0x4E00 && u <= 0x9FFF) || u == 0x3005 || (u >= 0xFF10 && u <= 0xFF5A)) return 1;
+            if (u >= 0x3041 && u <= 0x30FA) has_kana = 1;
             s += 3;
             continue;
         }
         uint8_t c1 = s[1];
         if (!c1) break;
         if ((c >= 0x88 && c <= 0x9F) || (c >= 0xE0 && c <= 0xFC)) return 1; /* SJIS kanji */
-        if (c == 0x82 && c1 >= 0x4F && c1 <= 0x58) return 1;                /* SJIS full-width digits */
+        if (c == 0x82 && c1 >= 0x4F && c1 <= 0x9A) return 1;                /* SJIS full-width alnum */
+        if ((c == 0x82 && c1 >= 0x9F && c1 <= 0xF1) || (c == 0x83 && c1 >= 0x40 && c1 <= 0x96)) has_kana = 1;
         s += 2;
     }
+    if (has_kana && has_alpha) return 1;
+    if (has_alpha && !has_accent && (has_upper || has_non_romaji)) return 1;
     return 0;
 }
 
@@ -1353,20 +1364,27 @@ static int synthesize_koyori_x68k(const char *text, int upsample_2x, int stream_
     static char dic_sjis[1024];
     static char g2p_utf8[1024];
     init_weight_offsets();
-    if (g2p_mode > 0 || (g2p_mode == 0 && should_use_awa_g2p(text))) {
+    int used_g2p = (g2p_mode > 0 || (g2p_mode == 0 && should_use_awa_g2p(text)));
+    if (used_g2p) {
         int force_g2p = (g2p_mode > 0);
         if (g_dic.loaded) {
-            dic_preprocess_sjis(text, dic_sjis, (int)sizeof(dic_sjis));
+            int rep = dic_preprocess_sjis(text, dic_sjis, (int)sizeof(dic_sjis));
             text = dic_sjis;
-            force_g2p = 1;
+            if (rep > 0) force_g2p = 1;
         }
         g2p_to_koyori_utf8(text, g2p_utf8, (int)sizeof(g2p_utf8), force_g2p);
         text = g2p_utf8;
     }
     if (!parse_text(text)) {
+        /* Fallback: if native Romaji/kana parser rejected text in auto mode, retry via awa-g2p */
+        if (g2p_mode == 0 && !used_g2p) {
+            g2p_to_koyori_utf8(text, g2p_utf8, (int)sizeof(g2p_utf8), 1);
+            if (parse_text(g2p_utf8)) goto parsed_ok;
+        }
         printf("Error: unsupported character or too many phonemes.\n");
         return -1;
     }
+parsed_ok:
     if (!nph) return 0;
 
     memset(ring, 0, sizeof ring);
@@ -1458,7 +1476,7 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Pico for X68000 v1.7.1 (996B neural TTS + awa-g2p/DIC.DAT + DMA)\n");
+    printf("Koyori-TTS Pico for X68000 v1.7.2 (996B neural TTS + awa-g2p/DIC.DAT + DMA)\n");
     printf("Usage: koyori68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -stream   Real-time streaming playback via Linked-Chain ADPCM DMA\n");
@@ -1519,7 +1537,7 @@ int main(int argc, char **argv) {
 
     int use_g2p = (g2p_mode > 0) || (g2p_mode == 0 && should_use_awa_g2p(text));
     if (use_g2p) dic_load(dic_path);
-    printf("Koyori-TTS Pico for X68000 v1.7.1 (%d Hz ADPCM%s%s%s)\n",
+    printf("Koyori-TTS Pico for X68000 v1.7.2 (%d Hz ADPCM%s%s%s)\n",
            sr, use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "",
            half_mode ? ", 32ms-half" : "",
            stream_mode ? ", DMA stream" : "");
