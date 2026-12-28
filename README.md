@@ -13,7 +13,8 @@
   - **25 MHz（X68000 Z / XVI OC）**: 無劣化・毎フレーム推論・15.625 kHz ADPCM でも **RTF 0.84×** で完全リアルタイム
   - **16 MHz（X68000 XVI 実機相当）**: `-half`（32 ms 更新）で 7.8125 kHz（**RTF 0.66×**）・15.625 kHz（**RTF 0.88×**）ともに完全リアルタイム
   - **10 MHz（初代 X68000 相当）**: `-half -7k` で **RTF 1.11×**（2.44 秒の音声を 2.73 秒で合成）
-- **極小バイナリ**: `koyori68k.x` 単体 **114.3 KB**（`awa-g2p` 1,200 漢字辞書込み、外部ファイル不要）
+- **極小バイナリ**: `koyori68k.x` 単体 **118.9 KB**（`awa-g2p` 1,200 漢字辞書内蔵、単体動作可能）
+- **外部拡張辞書 `DIC.DAT`（329 KB、任意配置）**: SudachiDict（Apache-2.0）由来の **21,896 熟語・動詞活用＋3,758 単漢字** を MC68000 ビッグエンディアン形式で収録。同じディレクトリに `DIC.DAT` を置くと自動読み込みされ、「仕事納め」「箸を拾った」なども **約 0.05 秒（10 MHz）** で高精度に読み上げます（`mame-yomi` 比 約 500 倍高速）。
 - **Shift-JIS 漢字かな混じり文対応（`awa-g2p` 内蔵）**: 漢字・数字を含む文は自動で `awa-g2p`（25 MHz で 0.01 秒 / 10 MHz で 0.04 秒）によりアクセント付きかなへ変換して即発声。従来のかな＋`^`・ローマ字入力もそのまま使えます。
 - **MC68000 極限最適化**:
   - 32 KB 事前計算 `MUL_4B` LUT ＋ **6 並列レジスタ常駐 68k ASM 行列積**（`MULS.W` ゼロ、**22 クロック/MAC**）
@@ -25,14 +26,15 @@
 
 ## X68000 (Human68k) での使い方
 
-ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.6.0.x`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases) から入手できます。
+ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.7.0.x` ＋ 外部辞書 `bin/DIC.DAT`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases) から入手できます。
 
 ```text
 C>koyori68k.x -help
 C>koyori68k.x
-C>koyori68k.x -stream 明日は仕事おさめです。
+C>koyori68k.x -half -stream 明日は仕事納めです。
+C>koyori68k.x -half -stream 橋の端で、箸を拾った。
 C>koyori68k.x -half -stream -7k 今日は2026年です。
-C>koyori68k.x -g2p -stream X68000
+C>koyori68k.x -half -g2p -stream X68000は16MHzです。
 C>koyori68k.x "konnichiwa, koyori pi^ko desu."
 ```
 

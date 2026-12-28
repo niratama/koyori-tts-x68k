@@ -5,7 +5,9 @@ This product is a derivative of koyori-tts-pico-for-arduino (Copyright 2026 ksas
 and the Koyori-TTS Pico runtime (https://koyori.yosbase.dev/pico/), licensed under
 the Apache License 2.0. It also incorporates awa-g2p from awa-tts
 (https://github.com/sizumita/awa-tts, Apache License 2.0) for Shift-JIS/UTF-8
-kanji, number, and alphanumeric G2P conversion.
+kanji, number, and alphanumeric G2P conversion, and an optional external Shift-JIS
+dictionary (DIC.DAT) generated from SudachiDict (Works Applications Co., Ltd.,
+Apache License 2.0).
 Changes: ported the fixed-point C++ engine to C99 + MC68000 assembly for SHARP X68000
 (Human68k), added Shift-JIS (CP932) kana frontend, integrated awa-g2p (src/awa_g2p_sjis.h,
 src/awa_g2p_data.h), OKI MSM6258V 4-bit ADPCM encoder (7.8125 / 15.625 kHz), hardware

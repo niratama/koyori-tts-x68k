@@ -19,6 +19,7 @@
 
 #include "koyori_tables.h"
 #include "awa_g2p_sjis.h"
+#include "dic_g2p_sjis.h"
 
 #define KOYORI_MAX_PHONES 254
 #define ADPCM_BUF_SIZE    131072
@@ -1307,9 +1308,9 @@ static int should_use_awa_g2p(const char *text) {
 }
 
 /* Convert awa-g2p Unicode codepoints into Koyori-compatible UTF-8 kana + '^' accent string */
-static int g2p_to_koyori_utf8(const char *input, char *out, int max_out) {
+static int g2p_to_koyori_utf8(const char *input, char *out, int max_out, int force_g2p) {
     static uint32_t cp[G2P_MAX_CP];
-    int n = awa_g2p_convert_cp(input, cp, G2P_MAX_CP);
+    int n = awa_g2p_convert_cp_ex(input, cp, G2P_MAX_CP, force_g2p);
     int i, pos = 0;
     int has_kana = 0, has_acc = 0, last_was_kana = 0;
 
@@ -1349,10 +1350,17 @@ static int g2p_to_koyori_utf8(const char *input, char *out, int max_out) {
 }
 
 static int synthesize_koyori_x68k(const char *text, int upsample_2x, int stream_mode, int adpcm_mode, int half_mode, int g2p_mode) {
+    static char dic_sjis[1024];
     static char g2p_utf8[1024];
     init_weight_offsets();
     if (g2p_mode > 0 || (g2p_mode == 0 && should_use_awa_g2p(text))) {
-        g2p_to_koyori_utf8(text, g2p_utf8, (int)sizeof(g2p_utf8));
+        int force_g2p = (g2p_mode > 0);
+        if (g_dic.loaded) {
+            dic_preprocess_sjis(text, dic_sjis, (int)sizeof(dic_sjis));
+            text = dic_sjis;
+            force_g2p = 1;
+        }
+        g2p_to_koyori_utf8(text, g2p_utf8, (int)sizeof(g2p_utf8), force_g2p);
         text = g2p_utf8;
     }
     if (!parse_text(text)) {
@@ -1450,7 +1458,7 @@ static const uint8_t DEFAULT_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Pico for X68000 v1.6.0 (996B neural TTS + awa-g2p + DMA stream)\n");
+    printf("Koyori-TTS Pico for X68000 v1.7.0 (996B neural TTS + awa-g2p/DIC.DAT + DMA)\n");
     printf("Usage: koyori68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -stream   Real-time streaming playback via Linked-Chain ADPCM DMA\n");
@@ -1506,8 +1514,10 @@ int main(int argc, char **argv) {
     }
 
     int use_g2p = (g2p_mode > 0) || (g2p_mode == 0 && should_use_awa_g2p(text));
-    printf("Koyori-TTS Pico for X68000 v1.6.0 (%d Hz ADPCM%s%s%s)\n",
-           sr, use_g2p ? ", awa-g2p" : "", half_mode ? ", 32ms-half" : "",
+    if (use_g2p) dic_load("DIC.DAT");
+    printf("Koyori-TTS Pico for X68000 v1.7.0 (%d Hz ADPCM%s%s%s)\n",
+           sr, use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "",
+           half_mode ? ", 32ms-half" : "",
            stream_mode ? ", DMA stream" : "");
     init_weight_offsets();
 #ifdef __m68k__

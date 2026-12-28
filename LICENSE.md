@@ -4,7 +4,7 @@
 
 | 対象 | 条件 |
 |---|---|
-| コード: `src/koyori_x68k.c`、`src/awa_g2p_sjis.h`、`src/awa_g2p_data.h`、`build_x68k.ps1`、`ref/KoyoriPico.cpp`、`ref/KoyoriPico.h` | [Apache License 2.0](licenses/LICENSE) と [NOTICE](NOTICE) |
+| コード・辞書: `src/koyori_x68k.c`、`src/awa_g2p_*.h`、`src/dic_g2p_sjis.h`、`tools/build_dic.py`、`DIC.DAT`、`build_x68k.ps1`、`ref/KoyoriPico.cpp`、`ref/KoyoriPico.h` | [Apache License 2.0](licenses/LICENSE) と [NOTICE](NOTICE) |
 | 音声モデル: `ref/koyori_kyr4.bin`、`src/koyori_tables.h`、`ref/koyori_tables.h`、および `koyori68k.x` / `bin/*.x` に含まれるモデル由来のデータ | [Koyori Model License 2.0](licenses/LICENSE-model.md) と [Koyori Voice Terms 1.0](licenses/speakers/koyori/NOTICE.md) |
 | 本プログラムで生成した音声 | [Koyori Voice Terms 1.0](licenses/speakers/koyori/NOTICE.md) |
 | 文書 `README.md` | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.ja) |
@@ -41,7 +41,7 @@
 
 ## 出典
 
-[Koyori-TTS Pico](https://koyori.yosbase.dev/pico/) (yossy and Koyori-TTS Pico contributors)、[koyori-tts-pico-for-arduino](https://github.com/ksasao/koyori-tts-pico-for-arduino) / [koyori-tts-pico-for-msx](https://github.com/ksasao/koyori-tts-pico-for-msx) (ksasao)、および漢字・英数 G2P として [awa-tts](https://github.com/sizumita/awa-tts) (`awa-g2p`, Apache License 2.0)。
+[Koyori-TTS Pico](https://koyori.yosbase.dev/pico/) (yossy and Koyori-TTS Pico contributors)、[koyori-tts-pico-for-arduino](https://github.com/ksasao/koyori-tts-pico-for-arduino) / [koyori-tts-pico-for-msx](https://github.com/ksasao/koyori-tts-pico-for-msx) (ksasao)、漢字・英数 G2P として [awa-tts](https://github.com/sizumita/awa-tts) (`awa-g2p`, Apache License 2.0)、および外部拡張辞書 `DIC.DAT` の元データとして [SudachiDict](https://github.com/WorksApplications/SudachiDict) (Works Applications Co., Ltd., Apache License 2.0)。
 教師モデルと学習データの出典は [THIRD_PARTY_NOTICES.md](licenses/THIRD_PARTY_NOTICES.md)、モデルの詳細は [MODEL_CARD.md](licenses/speakers/koyori/MODEL_CARD.md) に記載されています。
 このリポジトリには元ページのjsQRとqrcode-generatorは含まれていません (原文書が参照するライセンス文のみを収録しています)。
 

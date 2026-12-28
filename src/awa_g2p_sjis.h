@@ -339,7 +339,7 @@ static int g2p_needs_run(const uint32_t *raw, int n) {
 }
 
 /* Convert Shift-JIS or UTF-8 Japanese text -> accented Katakana codepoints in out_cp */
-static int awa_g2p_convert_cp(const char *input, uint32_t *out_cp, int max_out) {
+static int awa_g2p_convert_cp_ex(const char *input, uint32_t *out_cp, int max_out, int force) {
     static uint32_t raw[G2P_MAX_CP], s[G2P_MAX_CP], tbuf[G2P_MAX_CP];
     typedef struct { uint32_t ch; uint16_t off; uint8_t len; uint8_t pause; } G2PTok;
     static G2PTok toks[G2P_MAX_CP];
@@ -348,8 +348,8 @@ static int awa_g2p_convert_cp(const char *input, uint32_t *out_cp, int max_out) 
     int raw_n = g2p_decode_input(input, raw, G2P_MAX_CP);
     if (raw_n <= 0) return 0;
 
-    /* If pure kana/punctuation with no kanji/alnum, return decoded codepoints directly! */
-    if (!g2p_needs_run(raw, raw_n)) {
+    /* If pure kana/punctuation with no kanji/alnum (and not forced), return decoded codepoints directly! */
+    if (!force && !g2p_needs_run(raw, raw_n)) {
         int n = raw_n < max_out ? raw_n : max_out;
         memcpy(out_cp, raw, (size_t)n * sizeof(uint32_t));
         return n;
