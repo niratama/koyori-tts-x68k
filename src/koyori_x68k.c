@@ -1484,7 +1484,7 @@ static const uint8_t DEFAULT_PICO_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Zero/Pico for X68000 v1.9.0 (Zero 0-NN / Pico 996B NN + DIC.DAT + DMA)\n");
+    printf("Koyori-TTS Zero/Pico for X68000 v1.9.1 (Zero 0-NN / Pico 996B NN + DIC.DAT + DMA)\n");
     printf("Usage: koyori68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -zero     Use Koyori-TTS Zero engine (default, 0-NN, real-time on 10MHz -7k!)\n");
@@ -1496,6 +1496,8 @@ static void print_help(void) {
     printf("  -g2p      Enable awa-g2p + DIC.DAT (default for all text input)\n");
     printf("  -raw      Disable awa-g2p (direct kana + '^' accent or Romaji)\n");
     printf("  -dicfile <path>  Specify external dictionary file (default: DIC.DAT)\n");
+    printf("  -o <path> Save raw OKI ADPCM output to file\n");
+    printf("  -silent   Skip ADPCM playback (-silence, -noplay alias)\n");
     printf("  -help     Show this help message\n");
     printf("Examples:\n");
     printf("  koyori68k.x -7k -stream <SJIS kanji/English text>\n");
@@ -1515,6 +1517,8 @@ int main(int argc, char **argv) {
     const char *dic_path = "DIC.DAT";
     int g2p_mode = 1;  /* Default: awa-g2p enabled unless -raw */
     int g2p_explicit = 0;
+    const char *out_path = NULL;
+    int silent_mode = 0;
     int i;
 
     for (i = 1; i < argc; i++) {
@@ -1548,10 +1552,15 @@ int main(int argc, char **argv) {
             g2p_explicit = 1;
         } else if ((strcmp(argv[i], "-dicfile") == 0 || strcmp(argv[i], "-df") == 0) && i + 1 < argc) {
             dic_path = argv[++i];
+        } else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "-out") == 0) && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (strcmp(argv[i], "-silent") == 0 || strcmp(argv[i], "-silence") == 0 || strcmp(argv[i], "-noplay") == 0) {
+            silent_mode = 1;
         } else {
             text = argv[i];
         }
     }
+    if (silent_mode) stream_mode = 0;
 
     if (!text) {
         text = (const char *)(zero_mode ? DEFAULT_ZERO_SJIS : DEFAULT_PICO_SJIS);
@@ -1560,7 +1569,7 @@ int main(int argc, char **argv) {
 
     int use_g2p = (g2p_mode > 0) || (g2p_mode == 0 && should_use_awa_g2p(text));
     if (use_g2p) dic_load(dic_path);
-    printf("Koyori-TTS %s for X68000 v1.9.0 (%d Hz ADPCM%s%s%s)\n",
+    printf("Koyori-TTS %s for X68000 v1.9.1 (%d Hz ADPCM%s%s%s)\n",
            zero_mode ? "Zero" : "Pico",
            sr, use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "",
            (!zero_mode && half_mode) ? ", 32ms-half" : "",
@@ -1588,6 +1597,18 @@ int main(int argc, char **argv) {
                frames, audio_cs / 100, audio_cs % 100, (unsigned long)g_adpcm.out_bytes);
         printf("Synthesis time: %d.%02d sec (RTF %d.%02dx)\n",
                elapsed_cs / 100, elapsed_cs % 100, rtf_x100 / 100, rtf_x100 % 100);
+    }
+    if (out_path) {
+        FILE *fp = fopen(out_path, "wb");
+        if (fp) {
+            fwrite(g_adpcm.buf, 1, g_adpcm.out_bytes, fp);
+            fclose(fp);
+            printf("Saved %lu ADPCM bytes to %s\n", (unsigned long)g_adpcm.out_bytes, out_path);
+        } else {
+            printf("Error: failed to open %s\n", out_path);
+        }
+    }
+    if (!stream_mode && !silent_mode) {
         printf("Playing ADPCM (%d Hz)...\n", sr);
         _iocs_adpcmmod(0);
         _iocs_adpcmout(g_adpcm.buf, adpcm_mode, (int)g_adpcm.out_bytes);
@@ -1600,7 +1621,8 @@ int main(int argc, char **argv) {
         : synthesize_koyori_x68k(text, upsample_2x, stream_mode, adpcm_mode, half_mode, g2p_mode);
     if (frames <= 0) return 1;
     printf("Synthesized %d frames (%lu ADPCM bytes)\n", frames, (unsigned long)g_adpcm.out_bytes);
-    FILE *fp = fopen("out_koyori_x68k.pcm", "wb");
+    const char *save_p = out_path ? out_path : "out_koyori_x68k.pcm";
+    FILE *fp = fopen(save_p, "wb");
     if (fp) {
         fwrite(g_adpcm.buf, 1, g_adpcm.out_bytes, fp);
         fclose(fp);

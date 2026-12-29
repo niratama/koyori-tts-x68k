@@ -27,7 +27,7 @@
 
 ## X68000 (Human68k) での使い方
 
-ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.9.0.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases) から入手できます。
+ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.9.1.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases) から入手できます。
 
 ```text
 C>koyori68k.x -help
@@ -51,6 +51,8 @@ C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 | `-g2p` | `awa-g2p + DIC.DAT` を使用（**デフォルト**、漢字・ひらがな・英数すべて対応） |
 | `-raw` | `awa-g2p` を無効化（従来のかな＋`^`・ローマ字直接入力、`-nog2p` も可） |
 | `-dicfile <path>` | 外部辞書ファイルパスを指定（`-df` も可、デフォルト `DIC.DAT`、フル版は `DIC_FULL.DAT`） |
+| `-o <path>` | 生成した生 OKI ADPCM データをファイルへ書き出し（`-out` も可） |
+| `-silent` | ADPCM 再生をスキップ（`-silence`, `-noplay` も可。`-o` と併用でファイル保存のみ実行） |
 | `-help` | ヘルプ表示（`-h`, `--help`, `-?` も可） |
 
 ---
