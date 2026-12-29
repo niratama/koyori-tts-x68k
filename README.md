@@ -13,9 +13,10 @@
   - **10 MHz（初代 X68000 実機相当）**: **`-zero -7k -stream`**（8 kHz ネイティブ Zero エンジン）で **RTF 0.85×・開始遅延 0.16 秒・全 5 文 `Underruns: 0`** で完全リアルタイム達成！
   - **16 MHz（X68000 XVI 実機相当）**: **`-zero -stream`**（15.625 kHz フルネイティブ）で **RTF 0.84×・開始 0.10 秒**、`-zero -7k` で **RTF 0.51×・開始 0.06 秒**（Pico `-half` でも 7.8k/15.6k ともにリアルタイム）
   - **25 MHz（X68000 Z / XVI OC）**: **`-zero -stream`** で **RTF 0.56×・開始 0.07 秒**、`-zero -7k` で **RTF 0.33×・開始 0.04 秒**（Pico 無劣化 `-15k` でも **RTF 0.84×**）
-- **極小デュアルエンジン・バイナリ**: `koyori68k.x` 単体 **162.3 KB**（Pico + Zero 両エンジン ＋ `awa-g2p` 1,200 漢字辞書内蔵、単体動作可能）
+- **極小デュアルエンジン・バイナリ**: `koyori68k.x` 単体 **162.1 KB**（Zero デフォルト ＋ Pico 切替 ＋ `awa-g2p` 1,200 漢字辞書内蔵、単体動作可能）
 - **軽量外部拡張辞書 `DIC.DAT`（124.8 KB、FDD 対応・オンディスク検索）**: SudachiDict（Apache-2.0）由来の **6,964 熟語・動詞活用＋3,758 単漢字** を MC68000 ビッグエンディアン形式で収録。RAM 上へ全読み込みせず **3 KB 静的キャッシュ＋オンディスク二分探索（`fseek`/`fread`）** で検索するため、実機 2HD FDD でも高速に動作します（`--full` で約 329 KB フル版も生成可能）。
-- **Shift-JIS 漢字かな混じり文対応（`awa-g2p` 内蔵）**: 漢字・数字を含む文は自動で `awa-g2p`（25 MHz で 0.01 秒 / 10 MHz で 0.04 秒）によりアクセント付きかなへ変換して即発声。従来のかな＋`^`・ローマ字入力もそのまま使えます。
+- **Shift-JIS 漢字・かな・英数フル対応（`awa-g2p` デフォルト）**: すべてのテキスト入力（漢字・ひらがな・英数字・単位）をデフォルトで `awa-g2p`（25 MHz で 0.01 秒 / 10 MHz で 0.04 秒）によりアクセント付きかなへ変換して即発声。従来のかな＋`^`・ローマ字直接入力も `-raw` で使えます。
+- **長文連続ストリーミング対応（最大 1024 DMA チャンク / 約 33.5 秒）**: 12.5 秒（784 フレーム）超の長文でも `Underruns: 0` で最後まで途切れず読み上げます。
 - **MC68000 極限最適化**:
   - 32 KB 事前計算 `MUL_4B` LUT ＋ **6 並列レジスタ常駐 68k ASM 行列積**（`MULS.W` ゼロ、**22 クロック/MAC**）
   - 256B ミラー `LCOS` ＋キャリー分岐 `bcc` による **68k ASM 対数余弦変換**（`cosSum`）
@@ -26,27 +27,29 @@
 
 ## X68000 (Human68k) での使い方
 
-ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.8.6.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases) から入手できます。
+ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.9.0.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases) から入手できます。
 
 ```text
 C>koyori68k.x -help
-C>koyori68k.x -zero -7k -stream 明日は仕事納めです。
-C>koyori68k.x -zero -stream X68000は16MHzです。
-C>koyori68k.x -zero -stream とりあえずAndroidとかiPhoneとか
+C>koyori68k.x -7k -stream 明日は仕事納めです。
+C>koyori68k.x -stream X68000は16MHzです。
+C>koyori68k.x -stream とりあえずAndroidとかiPhoneとか
+C>koyori68k.x -pico -stream 橋の端で、箸を拾った。
 C>koyori68k.x -half -stream 橋の端で、箸を拾った。
-C>koyori68k.x -zero -dicfile DIC_FULL.DAT -stream 今日は2026年です。
-C>koyori68k.x "konnichiwa, koyori pi^ko desu."
+C>koyori68k.x -dicfile DIC_FULL.DAT -stream 今日は2026年です。
+C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 ```
 
 | オプション | 説明 |
 |---|---|
-| `-zero` | **Koyori-TTS Zero エンジン**を使用（`-z` も可、0-NN 決定木・10 MHz `-7k` / 16 MHz `-15k` でリアルタイム！） |
-| `-stream` | リンクアレイチェイン DMA（`_iocs_adpcmlot`）によるリアルタイム・ストリーミング再生（`-rt` も可） |
-| `-half` | 32 ms 間隔（1フレームおき）の NN 推論＋応答更新モード（`-fast` も可、XVI 16 MHz でリアルタイム対応） |
-| `-15k` | 15.625 kHz ADPCM 出力（2倍中点補間、デフォルト） |
-| `-7k` | 7.8125 kHz ADPCM 出力（1:1 ネイティブ出力、高速・省バッファ） |
-| `-g2p` | `awa-g2p` を強制使用（英字・数字のカタカナ読み上げ等） |
-| `-raw` | `awa-g2p` を無効化（従来のかな＋`^`・ローマ字直接入力） |
+| `-zero` | **Koyori-TTS Zero エンジン**を使用（**デフォルト**、`-z` も可、0-NN 決定木・10 MHz `-7k` / 16 MHz `-15k` でリアルタイム！） |
+| `-pico` | **Koyori-TTS Pico エンジン**（996 B NN、16 ms フル）を使用（`-full` も可） |
+| `-half` | **Pico 32 ms ハーフレート**モードへ自動切替（`-fast` も可、XVI 16 MHz でリアルタイム対応） |
+| `-stream` | リンクアレイチェイン DMA（`_iocs_adpcmlot`）によるリアルタイム・ストリーミング再生（`-rt` も可、最大 1024 チャンク / 約 33.5 秒） |
+| `-15k` | 15.625 kHz ADPCM 出力（デフォルト） |
+| `-7k` | 7.8125 kHz ADPCM 出力（Zero は 8 kHz ネイティブ合成、10 MHz リアルタイム対応） |
+| `-g2p` | `awa-g2p + DIC.DAT` を使用（**デフォルト**、漢字・ひらがな・英数すべて対応） |
+| `-raw` | `awa-g2p` を無効化（従来のかな＋`^`・ローマ字直接入力、`-nog2p` も可） |
 | `-dicfile <path>` | 外部辞書ファイルパスを指定（`-df` も可、デフォルト `DIC.DAT`、フル版は `DIC_FULL.DAT`） |
 | `-help` | ヘルプ表示（`-h`, `--help`, `-?` も可） |
 

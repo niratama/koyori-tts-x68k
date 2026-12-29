@@ -23,6 +23,7 @@
 
 #define KOYORI_MAX_PHONES 254
 #define ADPCM_BUF_SIZE    131072
+#define DMA_MAX_CHUNKS    1024
 
 /* ==========================================================================
  * OKI MSM6258V 4-bit ADPCM Encoder
@@ -1216,7 +1217,7 @@ typedef struct {
     int stream_mode;
     int adpcm_mode;
 #ifdef __m68k__
-    struct iocs_chain2 chain[256];
+    struct iocs_chain2 chain[DMA_MAX_CHUNKS];
     int nchunks;
     int started;
     uint32_t chunk_off;
@@ -1248,7 +1249,7 @@ static void render_one_frame(int reuse_resp, int *last_v, int *last_u) {
 #ifdef __m68k__
         if (g_rs.stream_mode) {
             g_rs.chunk_frames++;
-            if (g_rs.chunk_frames >= 8 && g_rs.nchunks < 255) {
+            if (g_rs.chunk_frames >= 8 && g_rs.nchunks < DMA_MAX_CHUNKS - 1) {
                 uint32_t clen = g_adpcm.out_bytes - g_rs.chunk_off;
                 if (clen > 0) {
                     int nc = g_rs.nchunks;
@@ -1441,7 +1442,7 @@ done:
 #ifdef __m68k__
     if (stream_mode) {
         uint32_t clen = g_adpcm.out_bytes - g_rs.chunk_off;
-        if (clen > 0 && g_rs.nchunks < 256) {
+        if (clen > 0 && g_rs.nchunks < DMA_MAX_CHUNKS) {
             int nc = g_rs.nchunks;
             g_rs.chain[nc].addr = g_adpcm.buf + g_rs.chunk_off;
             g_rs.chain[nc].len  = (unsigned short)clen;
@@ -1470,45 +1471,50 @@ done:
 
 #include "koyori_zero.h"
 
-/* Default SJIS phrase: "こんにちわ、こより ぴ^こです。" */
-static const uint8_t DEFAULT_SJIS[] = {
+/* Default SJIS phrases: "こんにちわ、こより ぜ^ろです。" / "こんにちわ、こより ぴ^こです。" */
+static const uint8_t DEFAULT_ZERO_SJIS[] = {
+    0x82,0xB1, 0x82,0xF1, 0x82,0xC9, 0x82,0xBF, 0x82,0xED, 0x81,0x41,
+    0x82,0xB1, 0x82,0xE6, 0x82,0xE8, 0x20, 0x82,0xBA, 0x5E, 0x82,0xEB,
+    0x82,0xC5, 0x82,0xB7, 0x81,0x42, 0x00
+};
+static const uint8_t DEFAULT_PICO_SJIS[] = {
     0x82,0xB1, 0x82,0xF1, 0x82,0xC9, 0x82,0xBF, 0x82,0xED, 0x81,0x41,
     0x82,0xB1, 0x82,0xE6, 0x82,0xE8, 0x20, 0x82,0xD2, 0x5E, 0x82,0xB1,
     0x82,0xC5, 0x82,0xB7, 0x81,0x42, 0x00
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Pico/Zero for X68000 v1.8.6 (Pico 996B NN / Zero 0-NN + DIC.DAT + DMA)\n");
+    printf("Koyori-TTS Zero/Pico for X68000 v1.9.0 (Zero 0-NN / Pico 996B NN + DIC.DAT + DMA)\n");
     printf("Usage: koyori68k.x [options] [text]\n");
     printf("Options:\n");
-    printf("  -zero     Use Koyori-TTS Zero engine (0-NN, native 16kHz, real-time on 10MHz!)\n");
+    printf("  -zero     Use Koyori-TTS Zero engine (default, 0-NN, real-time on 10MHz -7k!)\n");
+    printf("  -pico     Use Koyori-TTS Pico engine (996B NN, full 16ms; -full alias)\n");
+    printf("  -half     Use Koyori-TTS Pico in 32ms half-rate mode (real-time on XVI 16MHz)\n");
     printf("  -stream   Real-time streaming playback via Linked-Chain ADPCM DMA\n");
-    printf("  -half     32ms half-rate NN + response update (Pico mode, real-time on XVI 16MHz)\n");
     printf("  -15k      Output 15.625 kHz ADPCM (default)\n");
-    printf("  -7k       Output 7.8125 kHz ADPCM (half buffer)\n");
-    printf("  -g2p      Force awa-g2p (kanji + numbers + English -> kana)\n");
+    printf("  -7k       Output 7.8125 kHz ADPCM (native 8kHz in Zero, real-time on 10MHz!)\n");
+    printf("  -g2p      Enable awa-g2p + DIC.DAT (default for all text input)\n");
     printf("  -raw      Disable awa-g2p (direct kana + '^' accent or Romaji)\n");
     printf("  -dicfile <path>  Specify external dictionary file (default: DIC.DAT)\n");
     printf("  -help     Show this help message\n");
-    printf("Notes:\n");
-    printf("  By default, Shift-JIS/UTF-8 kanji, digits & mixed English auto-enable awa-g2p,\n");
-    printf("  while pure kana ('^') & Romaji use the native parser.\n");
     printf("Examples:\n");
-    printf("  koyori68k.x -zero -stream <SJIS kanji text>\n");
-    printf("  koyori68k.x -stream -half <SJIS kanji text>\n");
-    printf("  koyori68k.x -zero -dicfile DIC_FULL.DAT -stream <SJIS kanji text>\n");
+    printf("  koyori68k.x -7k -stream <SJIS kanji/English text>\n");
+    printf("  koyori68k.x -stream <SJIS text>          (16MHz+ full 15.625kHz)\n");
+    printf("  koyori68k.x -pico -stream <SJIS text>    (25MHz+ Pico 996B NN)\n");
+    printf("  koyori68k.x -raw \"konnichiw'a\"           (direct Romaji/kana '^')\n");
 }
 
 int main(int argc, char **argv) {
-    const char *text = (const char *)DEFAULT_SJIS;
+    const char *text = NULL;
     int upsample_2x = 1;
     int sr = 15625;
     int adpcm_mode = 0x0403;
     int stream_mode = 0;
     int half_mode = 0;
-    int zero_mode = 0;
+    int zero_mode = 1; /* Default: Koyori-TTS Zero */
     const char *dic_path = "DIC.DAT";
-    int g2p_mode = 0; /* 0: auto, 1: force -g2p, -1: -raw */
+    int g2p_mode = 1;  /* Default: awa-g2p enabled unless -raw */
+    int g2p_explicit = 0;
     int i;
 
     for (i = 1; i < argc; i++) {
@@ -1518,8 +1524,9 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(argv[i], "-zero") == 0 || strcmp(argv[i], "-z") == 0) {
             zero_mode = 1;
-        } else if (strcmp(argv[i], "-pico") == 0) {
+        } else if (strcmp(argv[i], "-pico") == 0 || strcmp(argv[i], "-full") == 0) {
             zero_mode = 0;
+            half_mode = 0;
         } else if (strcmp(argv[i], "-7k") == 0 || strcmp(argv[i], "-8k") == 0) {
             upsample_2x = 0;
             sr = 7812;
@@ -1531,11 +1538,14 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-stream") == 0 || strcmp(argv[i], "-rt") == 0) {
             stream_mode = 1;
         } else if (strcmp(argv[i], "-half") == 0 || strcmp(argv[i], "-fast") == 0) {
+            zero_mode = 0;
             half_mode = 1;
         } else if (strcmp(argv[i], "-g2p") == 0 || strcmp(argv[i], "-awa") == 0) {
             g2p_mode = 1;
+            g2p_explicit = 1;
         } else if (strcmp(argv[i], "-raw") == 0 || strcmp(argv[i], "-nog2p") == 0) {
             g2p_mode = -1;
+            g2p_explicit = 1;
         } else if ((strcmp(argv[i], "-dicfile") == 0 || strcmp(argv[i], "-df") == 0) && i + 1 < argc) {
             dic_path = argv[++i];
         } else {
@@ -1543,9 +1553,14 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (!text) {
+        text = (const char *)(zero_mode ? DEFAULT_ZERO_SJIS : DEFAULT_PICO_SJIS);
+        if (!g2p_explicit) g2p_mode = -1; /* preserve built-in '^' accent demo */
+    }
+
     int use_g2p = (g2p_mode > 0) || (g2p_mode == 0 && should_use_awa_g2p(text));
     if (use_g2p) dic_load(dic_path);
-    printf("Koyori-TTS %s for X68000 v1.8.6 (%d Hz ADPCM%s%s%s)\n",
+    printf("Koyori-TTS %s for X68000 v1.9.0 (%d Hz ADPCM%s%s%s)\n",
            zero_mode ? "Zero" : "Pico",
            sr, use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "",
            (!zero_mode && half_mode) ? ", 32ms-half" : "",

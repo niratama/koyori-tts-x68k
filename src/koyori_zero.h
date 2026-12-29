@@ -256,7 +256,7 @@ static inline void z_flush_dma_chunk(void) {
 #ifdef __m68k__
     if (!z_stream_mode) return;
     uint32_t clen = g_adpcm.out_bytes - g_rs.chunk_off;
-    if ((int)clen >= z_adpcm_chunk_bytes && g_rs.nchunks < 256) {
+    if ((int)clen >= z_adpcm_chunk_bytes && g_rs.nchunks < DMA_MAX_CHUNKS - 1) {
         int nc = g_rs.nchunks;
         g_rs.chain[nc].addr = g_adpcm.buf + g_rs.chunk_off;
         g_rs.chain[nc].len  = (unsigned short)clen;
@@ -1188,8 +1188,8 @@ static uint8_t z_next_phone(uint8_t *finished) {
 }
 
 static int synthesize_koyori_zero_x68k(const char *text, int upsample_2x, int stream_mode, int adpcm_mode, int g2p_mode) {
-    static char dic_sjis[1024];
-    static char g2p_utf8[1024];
+    static char dic_sjis[2048];
+    static char g2p_utf8[2048];
     int used_g2p = (g2p_mode > 0 || (g2p_mode == 0 && should_use_awa_g2p(text)));
     if (used_g2p) {
         int force_g2p = (g2p_mode > 0);
@@ -1264,7 +1264,7 @@ z_parsed_ok:
 #ifdef __m68k__
     if (stream_mode) {
         uint32_t clen = g_adpcm.out_bytes - g_rs.chunk_off;
-        if (clen > 0 && g_rs.nchunks < 256) {
+        if (clen > 0 && g_rs.nchunks < DMA_MAX_CHUNKS) {
             int nc = g_rs.nchunks;
             g_rs.chain[nc].addr = g_adpcm.buf + g_rs.chunk_off;
             g_rs.chain[nc].len  = (unsigned short)clen;
