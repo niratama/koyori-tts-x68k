@@ -19,6 +19,7 @@
 #endif
 #include "zero_voice.h"
 #include "zero_phrase.h"
+#include "zero_opm.h"
 
 enum { Z_PAUSE = 3, Z_EOS = 255, Z_MASK = 63, Z_ACCENT = 64, Z_NUCLEUS = 128 };
 #ifndef Z_GAP
@@ -1032,6 +1033,7 @@ static __attribute__((noinline)) void z_sound_8k(const uint8_t *a, const uint8_t
 }
 
 static __attribute__((noinline)) void z_sound(const uint8_t *a, const uint8_t *b, uint8_t mix) {
+    if (z_fm_mode) { z_opm_step_2ms(a, b, mix, z_pitch_q4); return; }
     if (!z_upsample_2x) { z_sound_8k(a, b, mix); return; }
     uint8_t pitch = (uint8_t)((z_pitch_q4 + 8) >> 4);
     uint8_t ga_n = z_scaled(a[3], (uint8_t)(128 - mix));
@@ -1199,6 +1201,7 @@ static int synthesize_koyori_zero_x68k(const char *text, int upsample_2x, int st
             if (rep > 0) force_g2p = 1;
         }
         g2p_to_koyori_utf8(text, g2p_utf8, (int)sizeof(g2p_utf8), force_g2p);
+        if (g_verbose_g2p) print_koyori_g2p_sjis(g2p_utf8);
         text = g2p_utf8;
     }
     if (!z_parse_text(text)) {
@@ -1238,6 +1241,8 @@ z_parsed_ok:
     if (stream_mode) _iocs_adpcmmod(0);
 #endif
 
+    if (z_fm_mode) z_opm_start();
+
     uint8_t j, pending = 0, finished = 0;
     for (j = 0; j < WINDOW; ++j) z_context[j] = Z_PAUSE;
     for (j = WINDOW; j <= 2 * WINDOW; ++j) {
@@ -1249,6 +1254,10 @@ z_parsed_ok:
         for (j = 0; j < 2 * WINDOW; ++j) z_context[j] = z_context[j + 1];
         z_context[2 * WINDOW] = z_next_phone(&finished);
         if (finished) pending--;
+    }
+    if (z_fm_mode) {
+        z_opm_stop();
+        return (z_fm_frames * 10 + 8) / 16;
     }
     uint8_t tail_n = upsample_2x ? (uint8_t)(2 * VR + 1) : (uint8_t)(2 * Z_VR8 + 1);
     for (j = 0; j < tail_n; ++j) {
