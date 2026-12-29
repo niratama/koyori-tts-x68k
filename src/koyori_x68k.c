@@ -1496,6 +1496,7 @@ done:
 }
 
 #include "koyori_zero.h"
+#include "zero_sing.h"
 
 /* Default SJIS phrases: "こんにちわ、こより ぜ^ろです。" / "こんにちわ、こより ぴ^こです。" */
 static const uint8_t DEFAULT_ZERO_SJIS[] = {
@@ -1510,11 +1511,13 @@ static const uint8_t DEFAULT_PICO_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Zero/Pico for X68000 v1.10.0 (Zero 0-NN / YM2151 FM / Pico 996B NN + DIC.DAT + DMA)\n");
+    printf("Koyori-TTS Zero/Pico for X68000 v1.11.0 (Zero 0-NN / YM2151 FM+Sing / Pico 996B NN + DIC.DAT + DMA)\n");
     printf("Usage: koyori68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -zero     Use Koyori-TTS Zero engine (default, 0-NN, real-time on 10MHz -7k!)\n");
     printf("  -fm       Pure YM2151 (OPM) FM voice mode (-opm alias, zero ADPCM!)\n");
+    printf("  -sing [sakura|chocho|<score>]  Real-time YM2151 FM singing (+Ch6 accomp!)\n");
+    printf("  -singfile <path>               Sing from a score text file (-sf alias)\n");
     printf("  -pico     Use Koyori-TTS Pico engine (996B NN, full 16ms; -full alias)\n");
     printf("  -half     Use Koyori-TTS Pico in 32ms half-rate mode (real-time on XVI 16MHz)\n");
     printf("  -stream   Real-time streaming playback via Linked-Chain ADPCM DMA\n");
@@ -1547,6 +1550,9 @@ int main(int argc, char **argv) {
     int g2p_explicit = 0;
     const char *out_path = NULL;
     int silent_mode = 0;
+    int sing_mode = 0;
+    const char *sing_arg = NULL;
+    const char *sing_file = NULL;
     int i;
 
     for (i = 1; i < argc; i++) {
@@ -1559,6 +1565,12 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-fm") == 0 || strcmp(argv[i], "-opm") == 0) {
             zero_mode = 1;
             z_fm_mode = 1;
+        } else if (strcmp(argv[i], "-sing") == 0) {
+            sing_mode = 1;
+            if (i + 1 < argc && argv[i + 1][0] != '-') sing_arg = argv[++i];
+        } else if ((strcmp(argv[i], "-singfile") == 0 || strcmp(argv[i], "-sf") == 0) && i + 1 < argc) {
+            sing_mode = 1;
+            sing_file = argv[++i];
         } else if (strcmp(argv[i], "-pico") == 0 || strcmp(argv[i], "-full") == 0) {
             zero_mode = 0;
             half_mode = 0;
@@ -1601,13 +1613,33 @@ int main(int argc, char **argv) {
         if (!g2p_explicit) g2p_mode = -1; /* preserve built-in '^' accent demo */
     }
 
+    if (sing_mode) {
+        printf("Koyori-TTS Zero for X68000 v1.11.0 (YM2151 OPM Real-Time Singing)\n");
+#ifdef __m68k__
+        struct iocs_time t0 = _iocs_ontime();
+        int notes = sing_file ? synthesize_koyori_sing_file_x68k(sing_file)
+                              : synthesize_koyori_sing_x68k(sing_arg);
+        struct iocs_time t1 = _iocs_ontime();
+        if (notes < 0) return 1;
+        int elapsed_cs = t1.sec - t0.sec;
+        if (elapsed_cs < 0) elapsed_cs += 8640000;
+        printf("Sang %d notes (%d.%02ds real-time via YM2151 OPM, 0 ADPCM)\n",
+               notes, elapsed_cs / 100, elapsed_cs % 100);
+        printf("Finished.\n");
+#else
+        if (sing_file) synthesize_koyori_sing_file_x68k(sing_file);
+        else           synthesize_koyori_sing_x68k(sing_arg);
+#endif
+        return 0;
+    }
+
     int use_g2p = (g2p_mode > 0) || (g2p_mode == 0 && should_use_awa_g2p(text));
     if (use_g2p) dic_load(dic_path);
     if (z_fm_mode) {
-        printf("Koyori-TTS Zero for X68000 v1.10.0 (YM2151 OPM FM%s)\n",
+        printf("Koyori-TTS Zero for X68000 v1.11.0 (YM2151 OPM FM%s)\n",
                use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "");
     } else {
-        printf("Koyori-TTS %s for X68000 v1.10.0 (%d Hz ADPCM%s%s%s)\n",
+        printf("Koyori-TTS %s for X68000 v1.11.0 (%d Hz ADPCM%s%s%s)\n",
                zero_mode ? "Zero" : "Pico",
                sr, use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "",
                (!zero_mode && half_mode) ? ", 32ms-half" : "",

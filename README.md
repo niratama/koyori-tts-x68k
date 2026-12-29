@@ -17,7 +17,8 @@
   - Ch 0–1（`ALG 4`）：偶数/奇数倍音クロスフェードによるクリックレス F1 / F2 ＋ プロトタイプ別動的帯域幅（Q 制御）
   - Ch 2（`ALG 4`）：動的帯域幅付き F3、Ch 3（`ALG 7`）：F0 基音補強、Ch 4（`ALG 4`, +1oct / `MUL=0`）：最大 30×F0（約 3.5〜5.6 kHz）の F4
   - Ch 5（`ALG 4, FB=7`）：有声摩擦音（ザ行・ジャ行）専用ピッチ同期バズ、Ch 7（`ALG 7`）：YM2151 ハードウェアノイズ（反比例ノイズクロックマッピング＋2 ms × 5 サブステップ破裂音ピークホールド）
-- **極小デュアルエンジン・バイナリ**: `koyori68k.x` 単体 **173 KB**（Zero デフォルト ＋ YM2151 FM ＋ Pico 切替 ＋ `awa-g2p` 1,200 漢字辞書内蔵、単体動作可能）
+- **YM2151 (OPM) リアルタイム歌唱モード（`-sing` / `-singfile`）**: **ADPCM 不使用・YM2151 8ch フル活用**で、Koyori Zero のフォルマントを音階・ポルタメント・5.5 Hz ビブラート付きでリアルタイム歌唱！空いている **Ch 6** を使って箏（こと）／エレピ風 FM 伴奏も同時演奏します（パブリックドメイン曲 `sakura` / `chocho` 内蔵＋テキストスコアサンプル `songs/sakura.txt`, `songs/chocho.txt` 同梱）。
+- **極小デュアルエンジン・バイナリ**: `koyori68k.x` 単体 **184.6 KB**（Zero デフォルト ＋ YM2151 FM 発声＆歌唱 ＋ Pico 切替 ＋ `awa-g2p` 1,200 漢字辞書内蔵、単体動作可能）
 - **オンディスク外部拡張辞書（RAM 消費 3 KB 固定）**: SudachiDict（Apache-2.0）由来の MC68000 ビッグエンディアン辞書を **3 KB 静的キャッシュ＋オンディスク二分探索（`fseek`/`fread`）** で検索。用途に応じて 4 サイズから選択可能（`tools/build_dic.py` で生成可能）：
   - `DIC.DAT`（121 KB / 6,928 語＋3,691 単漢字）：省容量 FDD 向け（標準同梱）
   - `DIC_FULL.DAT`（324 KB / 21,877 語＋3,691 単漢字）：バランス版（標準同梱）
@@ -35,10 +36,13 @@
 
 ## X68000 (Human68k) での使い方
 
-ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.10.0.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases)（`DIC_LARGE.DAT`・`DIC_MEGA.DAT` 含む）から入手できます。
+ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.11.0.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT` ＋ サンプル曲 `songs/`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases)（`DIC_LARGE.DAT`・`DIC_MEGA.DAT` 含む）から入手できます。
 
 ```text
 C>koyori68k.x -help
+C>koyori68k.x -sing sakura
+C>koyori68k.x -sing chocho
+C>koyori68k.x -singfile songs\sakura.txt
 C>koyori68k.x -fm 明日は仕事納めです。
 C>koyori68k.x -fm -dicfile DIC_MEGA.DAT -v 午前十時、彼女は新宿のジャズ喫茶にいた。
 C>koyori68k.x -7k -stream 明日は仕事納めです。
@@ -52,6 +56,8 @@ C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 |---|---|
 | `-zero` | **Koyori-TTS Zero エンジン**を使用（**デフォルト**、`-z` も可、0-NN 決定木・10 MHz `-7k` / 16 MHz `-15k` でリアルタイム！） |
 | `-fm` | **YM2151 (OPM) 純 FM 音源リアルタイム音声合成モード**（`-opm` も可、ADPCM 不使用・7ch 駆動・10 MHz で CPU 負荷 5% 未満！） |
+| `-sing [arg]` | **YM2151 リアルタイム歌唱モード**（`sakura` / `chocho` 内蔵デモ、または `"t100 sa:a4:4 ku:a4:4 ra:b4:2"` 形式のスコア直接指定。Ch 6 で FM 伴奏同時演奏！） |
+| `-singfile <path>` | スコアテキストファイルからリアルタイム歌唱（`-sf` も可、`songs/sakura.txt`, `songs/chocho.txt` 同梱） |
 | `-pico` | **Koyori-TTS Pico エンジン**（996 B NN、16 ms フル）を使用（`-full` も可） |
 | `-half` | **Pico 32 ms ハーフレート**モードへ自動切替（`-fast` も可、XVI 16 MHz でリアルタイム対応） |
 | `-stream` | リンクアレイチェイン DMA（`_iocs_adpcmlot`）によるリアルタイム・ストリーミング再生（`-rt` も可、最大 1024 チャンク / 約 33.5 秒） |
