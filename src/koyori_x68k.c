@@ -1319,6 +1319,31 @@ static int should_use_awa_g2p(const char *text) {
     return 0;
 }
 
+static int g_verbose_g2p = 0;
+
+/* Print Koyori UTF-8 kana + '^' accent string as Shift-JIS on Human68k */
+static void print_koyori_g2p_sjis(const char *s) {
+    const uint8_t *p = (const uint8_t *)s;
+    printf("G2P: ");
+    while (*p) {
+        if (*p < 0x80) {
+            putchar(*p++);
+        } else if ((p[0] & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+            uint16_t u = (uint16_t)(((uint16_t)(p[0] & 15) << 12) | ((uint16_t)(p[1] & 63) << 6) | (p[2] & 63));
+            if (u >= 0x3041 && u <= 0x3093) {
+                putchar(0x82);
+                putchar((int)(0x9F + (u - 0x3041)));
+            } else {
+                putchar('?');
+            }
+            p += 3;
+        } else {
+            putchar(*p++);
+        }
+    }
+    putchar('\n');
+}
+
 /* Convert awa-g2p Unicode codepoints into Koyori-compatible UTF-8 kana + '^' accent string */
 static int g2p_to_koyori_utf8(const char *input, char *out, int max_out, int force_g2p) {
     static uint32_t cp[G2P_MAX_CP];
@@ -1374,6 +1399,7 @@ static int synthesize_koyori_x68k(const char *text, int upsample_2x, int stream_
             if (rep > 0) force_g2p = 1;
         }
         g2p_to_koyori_utf8(text, g2p_utf8, (int)sizeof(g2p_utf8), force_g2p);
+        if (g_verbose_g2p) print_koyori_g2p_sjis(g2p_utf8);
         text = g2p_utf8;
     }
     if (!parse_text(text)) {
@@ -1484,10 +1510,11 @@ static const uint8_t DEFAULT_PICO_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Zero/Pico for X68000 v1.9.1 (Zero 0-NN / Pico 996B NN + DIC.DAT + DMA)\n");
+    printf("Koyori-TTS Zero/Pico for X68000 v1.10.0 (Zero 0-NN / YM2151 FM / Pico 996B NN + DIC.DAT + DMA)\n");
     printf("Usage: koyori68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -zero     Use Koyori-TTS Zero engine (default, 0-NN, real-time on 10MHz -7k!)\n");
+    printf("  -fm       Pure YM2151 (OPM) FM voice mode (-opm alias, zero ADPCM!)\n");
     printf("  -pico     Use Koyori-TTS Pico engine (996B NN, full 16ms; -full alias)\n");
     printf("  -half     Use Koyori-TTS Pico in 32ms half-rate mode (real-time on XVI 16MHz)\n");
     printf("  -stream   Real-time streaming playback via Linked-Chain ADPCM DMA\n");
@@ -1498,6 +1525,7 @@ static void print_help(void) {
     printf("  -dicfile <path>  Specify external dictionary file (default: DIC.DAT)\n");
     printf("  -o <path> Save raw OKI ADPCM output to file\n");
     printf("  -silent   Skip ADPCM playback (-silence, -noplay alias)\n");
+    printf("  -v        Print G2P reading (kana + '^' accent) before synthesis\n");
     printf("  -help     Show this help message\n");
     printf("Examples:\n");
     printf("  koyori68k.x -7k -stream <SJIS kanji/English text>\n");
@@ -1528,9 +1556,13 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(argv[i], "-zero") == 0 || strcmp(argv[i], "-z") == 0) {
             zero_mode = 1;
+        } else if (strcmp(argv[i], "-fm") == 0 || strcmp(argv[i], "-opm") == 0) {
+            zero_mode = 1;
+            z_fm_mode = 1;
         } else if (strcmp(argv[i], "-pico") == 0 || strcmp(argv[i], "-full") == 0) {
             zero_mode = 0;
             half_mode = 0;
+            z_fm_mode = 0;
         } else if (strcmp(argv[i], "-7k") == 0 || strcmp(argv[i], "-8k") == 0) {
             upsample_2x = 0;
             sr = 7812;
@@ -1556,11 +1588,13 @@ int main(int argc, char **argv) {
             out_path = argv[++i];
         } else if (strcmp(argv[i], "-silent") == 0 || strcmp(argv[i], "-silence") == 0 || strcmp(argv[i], "-noplay") == 0) {
             silent_mode = 1;
+        } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "-verbose") == 0 || strcmp(argv[i], "-show-g2p") == 0) {
+            g_verbose_g2p = 1;
         } else {
             text = argv[i];
         }
     }
-    if (silent_mode) stream_mode = 0;
+    if (silent_mode || z_fm_mode) stream_mode = 0;
 
     if (!text) {
         text = (const char *)(zero_mode ? DEFAULT_ZERO_SJIS : DEFAULT_PICO_SJIS);
@@ -1569,11 +1603,16 @@ int main(int argc, char **argv) {
 
     int use_g2p = (g2p_mode > 0) || (g2p_mode == 0 && should_use_awa_g2p(text));
     if (use_g2p) dic_load(dic_path);
-    printf("Koyori-TTS %s for X68000 v1.9.1 (%d Hz ADPCM%s%s%s)\n",
-           zero_mode ? "Zero" : "Pico",
-           sr, use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "",
-           (!zero_mode && half_mode) ? ", 32ms-half" : "",
-           stream_mode ? ", DMA stream" : "");
+    if (z_fm_mode) {
+        printf("Koyori-TTS Zero for X68000 v1.10.0 (YM2151 OPM FM%s)\n",
+               use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "");
+    } else {
+        printf("Koyori-TTS %s for X68000 v1.10.0 (%d Hz ADPCM%s%s%s)\n",
+               zero_mode ? "Zero" : "Pico",
+               sr, use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "",
+               (!zero_mode && half_mode) ? ", 32ms-half" : "",
+               stream_mode ? ", DMA stream" : "");
+    }
     init_weight_offsets();
 #ifdef __m68k__
     struct iocs_time t0 = _iocs_ontime();
@@ -1585,7 +1624,10 @@ int main(int argc, char **argv) {
     int elapsed_cs = t1.sec - t0.sec;
     if (elapsed_cs < 0) elapsed_cs += 8640000;
     int audio_cs = (int)(((int32_t)frames * 160L) / 100L); /* 16ms/frame */
-    if (stream_mode) {
+    if (z_fm_mode) {
+        printf("Played %d FM frames (%d.%02ds real-time via YM2151 OPM)\n",
+               z_fm_frames, elapsed_cs / 100, elapsed_cs % 100);
+    } else if (stream_mode) {
         printf("Streamed %d frames (%d.%02ds audio, %lu ADPCM bytes)\n",
                frames, audio_cs / 100, audio_cs % 100, (unsigned long)g_adpcm.out_bytes);
         printf("Start latency: %d.%02ds, Total: %d.%02ds, Underruns: %d\n",
@@ -1608,7 +1650,7 @@ int main(int argc, char **argv) {
             printf("Error: failed to open %s\n", out_path);
         }
     }
-    if (!stream_mode && !silent_mode) {
+    if (!stream_mode && !silent_mode && !z_fm_mode) {
         printf("Playing ADPCM (%d Hz)...\n", sr);
         _iocs_adpcmmod(0);
         _iocs_adpcmout(g_adpcm.buf, adpcm_mode, (int)g_adpcm.out_bytes);

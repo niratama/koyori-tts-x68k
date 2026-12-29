@@ -5,3 +5,5 @@
 *.wav
 _upstream/
 toolchains/
+DIC_LARGE.DAT
+DIC_MEGA.DAT

@@ -13,8 +13,16 @@
   - **10 MHz（初代 X68000 実機相当）**: **`-zero -7k -stream`**（8 kHz ネイティブ Zero エンジン）で **RTF 0.85×・開始遅延 0.16 秒・全 5 文 `Underruns: 0`** で完全リアルタイム達成！
   - **16 MHz（X68000 XVI 実機相当）**: **`-zero -stream`**（15.625 kHz フルネイティブ）で **RTF 0.84×・開始 0.10 秒**、`-zero -7k` で **RTF 0.51×・開始 0.06 秒**（Pico `-half` でも 7.8k/15.6k ともにリアルタイム）
   - **25 MHz（X68000 Z / XVI OC）**: **`-zero -stream`** で **RTF 0.56×・開始 0.07 秒**、`-zero -7k` で **RTF 0.33×・開始 0.04 秒**（Pico 無劣化 `-15k` でも **RTF 0.84×**）
-- **極小デュアルエンジン・バイナリ**: `koyori68k.x` 単体 **162.1 KB**（Zero デフォルト ＋ Pico 切替 ＋ `awa-g2p` 1,200 漢字辞書内蔵、単体動作可能）
-- **軽量外部拡張辞書 `DIC.DAT`（124.8 KB、FDD 対応・オンディスク検索）**: SudachiDict（Apache-2.0）由来の **6,964 熟語・動詞活用＋3,758 単漢字** を MC68000 ビッグエンディアン形式で収録。RAM 上へ全読み込みせず **3 KB 静的キャッシュ＋オンディスク二分探索（`fseek`/`fread`）** で検索するため、実機 2HD FDD でも高速に動作します（`--full` で約 329 KB フル版も生成可能）。
+- **純 YM2151 (OPM) FM 音源リアルタイム音声合成モード（`-fm` / `-opm`）**: **ADPCM 不使用・波形合成ゼロ・CPU 負荷 5% 未満**で、X68000 内蔵 YM2151（4.000 MHz）の 7ch のみでリアルタイム日本語発声！
+  - Ch 0–1（`ALG 4`）：偶数/奇数倍音クロスフェードによるクリックレス F1 / F2 ＋ プロトタイプ別動的帯域幅（Q 制御）
+  - Ch 2（`ALG 4`）：動的帯域幅付き F3、Ch 3（`ALG 7`）：F0 基音補強、Ch 4（`ALG 4`, +1oct / `MUL=0`）：最大 30×F0（約 3.5〜5.6 kHz）の F4
+  - Ch 5（`ALG 4, FB=7`）：有声摩擦音（ザ行・ジャ行）専用ピッチ同期バズ、Ch 7（`ALG 7`）：YM2151 ハードウェアノイズ（反比例ノイズクロックマッピング＋2 ms × 5 サブステップ破裂音ピークホールド）
+- **極小デュアルエンジン・バイナリ**: `koyori68k.x` 単体 **173 KB**（Zero デフォルト ＋ YM2151 FM ＋ Pico 切替 ＋ `awa-g2p` 1,200 漢字辞書内蔵、単体動作可能）
+- **オンディスク外部拡張辞書（RAM 消費 3 KB 固定）**: SudachiDict（Apache-2.0）由来の MC68000 ビッグエンディアン辞書を **3 KB 静的キャッシュ＋オンディスク二分探索（`fseek`/`fread`）** で検索。用途に応じて 4 サイズから選択可能（`tools/build_dic.py` で生成可能）：
+  - `DIC.DAT`（121 KB / 6,928 語＋3,691 単漢字）：省容量 FDD 向け（標準同梱）
+  - `DIC_FULL.DAT`（324 KB / 21,877 語＋3,691 単漢字）：バランス版（標準同梱）
+  - `DIC_LARGE.DAT`（959 KB / 63,538 語＋3,691 単漢字）：2HD FDD 1 枚（1.2 MB）最大構成（Releases 別配布）
+  - `DIC_MEGA.DAT`（6.05 MB / 351,977 語＋3,691 単漢字）：HDD / WinDrv / エミュレータ向け全収録版（Releases 別配布）
 - **Shift-JIS 漢字・かな・英数フル対応（`awa-g2p` デフォルト）**: すべてのテキスト入力（漢字・ひらがな・英数字・単位）をデフォルトで `awa-g2p`（25 MHz で 0.01 秒 / 10 MHz で 0.04 秒）によりアクセント付きかなへ変換して即発声。従来のかな＋`^`・ローマ字直接入力も `-raw` で使えます。
 - **長文連続ストリーミング対応（最大 1024 DMA チャンク / 約 33.5 秒）**: 12.5 秒（784 フレーム）超の長文でも `Underruns: 0` で最後まで途切れず読み上げます。
 - **MC68000 極限最適化**:
@@ -27,22 +35,23 @@
 
 ## X68000 (Human68k) での使い方
 
-ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.9.1.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases) から入手できます。
+ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.10.0.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases)（`DIC_LARGE.DAT`・`DIC_MEGA.DAT` 含む）から入手できます。
 
 ```text
 C>koyori68k.x -help
+C>koyori68k.x -fm 明日は仕事納めです。
+C>koyori68k.x -fm -dicfile DIC_MEGA.DAT -v 午前十時、彼女は新宿のジャズ喫茶にいた。
 C>koyori68k.x -7k -stream 明日は仕事納めです。
 C>koyori68k.x -stream X68000は16MHzです。
-C>koyori68k.x -stream とりあえずAndroidとかiPhoneとか
 C>koyori68k.x -pico -stream 橋の端で、箸を拾った。
 C>koyori68k.x -half -stream 橋の端で、箸を拾った。
-C>koyori68k.x -dicfile DIC_FULL.DAT -stream 今日は2026年です。
 C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 ```
 
 | オプション | 説明 |
 |---|---|
 | `-zero` | **Koyori-TTS Zero エンジン**を使用（**デフォルト**、`-z` も可、0-NN 決定木・10 MHz `-7k` / 16 MHz `-15k` でリアルタイム！） |
+| `-fm` | **YM2151 (OPM) 純 FM 音源リアルタイム音声合成モード**（`-opm` も可、ADPCM 不使用・7ch 駆動・10 MHz で CPU 負荷 5% 未満！） |
 | `-pico` | **Koyori-TTS Pico エンジン**（996 B NN、16 ms フル）を使用（`-full` も可） |
 | `-half` | **Pico 32 ms ハーフレート**モードへ自動切替（`-fast` も可、XVI 16 MHz でリアルタイム対応） |
 | `-stream` | リンクアレイチェイン DMA（`_iocs_adpcmlot`）によるリアルタイム・ストリーミング再生（`-rt` も可、最大 1024 チャンク / 約 33.5 秒） |
@@ -50,9 +59,10 @@ C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 | `-7k` | 7.8125 kHz ADPCM 出力（Zero は 8 kHz ネイティブ合成、10 MHz リアルタイム対応） |
 | `-g2p` | `awa-g2p + DIC.DAT` を使用（**デフォルト**、漢字・ひらがな・英数すべて対応） |
 | `-raw` | `awa-g2p` を無効化（従来のかな＋`^`・ローマ字直接入力、`-nog2p` も可） |
-| `-dicfile <path>` | 外部辞書ファイルパスを指定（`-df` も可、デフォルト `DIC.DAT`、フル版は `DIC_FULL.DAT`） |
+| `-dicfile <path>` | 外部辞書ファイルパスを指定（`-df` も可、デフォルト `DIC.DAT`、`DIC_FULL.DAT` / `DIC_LARGE.DAT` / `DIC_MEGA.DAT`） |
 | `-o <path>` | 生成した生 OKI ADPCM データをファイルへ書き出し（`-out` も可） |
 | `-silent` | ADPCM 再生をスキップ（`-silence`, `-noplay` も可。`-o` と併用でファイル保存のみ実行） |
+| `-v` | G2P 変換後の読み（かな＋`^` アクセント）を合成前に Shift-JIS 表示（`-verbose`, `-show-g2p` も可） |
 | `-help` | ヘルプ表示（`-h`, `--help`, `-?` も可） |
 
 ---

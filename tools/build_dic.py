@@ -88,14 +88,22 @@ def encode_kana(reading):
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: python tools/build_dic.py <path/to/small_lex.zip> [out_path] [--full]")
+        print("Usage: python tools/build_dic.py <path/to/small_lex.zip> [out_path] [--full|--large|--mega]")
         sys.exit(1)
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    is_full = "--full" in sys.argv[1:]
+    is_mega  = "--mega"  in sys.argv[1:]
+    is_large = "--large" in sys.argv[1:]
+    is_full  = "--full"  in sys.argv[1:]
     zip_path = args[0]
     out_path = args[1] if len(args) > 1 else "DIC.DAT"
-    max_nouns = 12000 if is_full else DEFAULT_NOUNS
-    max_verbs = 10000 if is_full else DEFAULT_VERBS
+    if is_mega:
+        max_nouns, max_verbs = 999999, 999999
+    elif is_large:
+        max_nouns, max_verbs = 38000, 26000
+    elif is_full:
+        max_nouns, max_verbs = 12000, 10000
+    else:
+        max_nouns, max_verbs = DEFAULT_NOUNS, DEFAULT_VERBS
 
     nouns = {}   # surface -> (cost, kana_bytes)
     verbs = {}   # surface -> (cost, kana_bytes)
@@ -108,13 +116,16 @@ def main():
             for row in reader:
                 if len(row) < 12:
                     continue
+                # Skip Sudachi non-standalone A-unit / bound rendaku entries (left_id == -1)
+                if row[1] == "-1" or row[2] == "-1":
+                    continue
                 surf = row[0]
                 if not surf or not has_kanji(surf) or len(surf) > 6:
                     continue
                 # Must start with kanji (so longest-match triggers cleanly on kanji!)
                 if not is_kanji(surf[0]):
                     continue
-                # Skip proper nouns with very high cost or weird symbols
+                # Skip symbols
                 pos1 = row[5]
                 if pos1 in ("補助記号", "記号", "空白"):
                     continue
@@ -129,11 +140,11 @@ def main():
                     continue
                 cost = int(row[3])
                 if row[6] == "固有名詞":
-                    cost += 3500
+                    cost += 1500
                 if len(surf) == 1:
                     if surf not in kanjis or cost < kanjis[surf][0]:
                         kanjis[surf] = (cost, kb)
-                elif pos1 in ("動詞", "形容詞"):
+                elif pos1 in ("動詞", "形容詞", "形状詞"):
                     v_cost = cost - (2000 if len(surf) == 2 else 0)
                     if surf not in verbs or v_cost < verbs[surf][0]:
                         verbs[surf] = (v_cost, kb)
