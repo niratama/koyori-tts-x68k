@@ -179,7 +179,20 @@ def load_video_frames(path, w=256, h=192, fps=12.0, colors=256, max_frames=0, pa
 
     if colors == 16:
         pal_x68k = [rgb_to_x68k(i * 17, i * 17, i * 17) for i in range(16)]
-        frames = [((np.frombuffer(b, dtype=np.uint8).reshape(h, w).astype(np.uint16) * 15 + 127) // 255).astype(np.uint8) for b in raw_frames]
+        frames = []
+        prev_q = None
+        for b in raw_frames:
+            cur_q = ((np.frombuffer(b, dtype=np.uint8).reshape(h, w).astype(np.uint16) * 15 + 127) // 255).astype(np.uint8)
+            if thresh > 0:
+                # Clamp near-black/near-white H.264 ringing halos cleanly to 0 / 15
+                cur_q[cur_q <= 1] = 0
+                cur_q[cur_q >= 14] = 15
+                if prev_q is not None:
+                    # NEVER suppress transitions to pure black (0) or pure white (15) to avoid gray ghosting!
+                    keep = (np.abs(cur_q.astype(np.int16) - prev_q.astype(np.int16)) <= thresh) & (cur_q != 0) & (cur_q != 15)
+                    cur_q[keep] = prev_q[keep]
+            frames.append(cur_q)
+            prev_q = cur_q
         return pal_x68k, frames
     else:
         # Build global 255-color palette (reserve index 0 = pure black for GVRAM background!)

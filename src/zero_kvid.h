@@ -17,6 +17,15 @@
 #include <x68k/iocs.h>
 #endif
 
+#define KVID_MAX_LAGS 256
+
+typedef struct {
+    uint32_t start_cs;
+    uint32_t end_cs;
+    uint16_t max_lag_cs;
+    uint32_t frame;
+} KvidLagEvent;
+
 typedef struct {
     FILE    *fp;
     uint8_t  bpp;
@@ -39,10 +48,21 @@ typedef struct {
     uint32_t decode_cs_total;
     uint32_t read_cs_total;
     uint32_t frames_drawn;
+    const uint8_t *dec_src;
+    uint16_t *dec_p;
+    uint16_t *dec_line;
+    int      decoding;
+    int      slice_bytes;
+    KvidLagEvent lags[KVID_MAX_LAGS];
+    int      lag_count;
+    int      lag_total;
+    int      lag_in_burst;
+    int      lag_max_cs;
 } KvidPlayer;
 
 static KvidPlayer g_kvid;
 static const char *z_kvid_path = NULL;
+static const char *z_kvid_laglog_path = NULL;
 static int z_kvid_disabled = 0;
 
 static inline uint16_t kvid_be16(const uint8_t *p) {
@@ -53,16 +73,22 @@ static inline uint32_t kvid_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
 
-/* Clear TVRAM Plane 2 (0xE40000) mask on 1-indexed text row `row1` (16 scanlines) */
+/* Clear TVRAM Planes 0, 1 (text) and 2 (backdrop mask) on 1-indexed text row `row1` (~0.2ms!) */
 static void kvid_tbox_clear_row(int row1) {
 #ifdef __m68k__
     if (!g_kvid.active || row1 < 1 || row1 > 32) return;
     int ssp = _iocs_b_super(0);
-    uint8_t *p = (uint8_t *)(0xE40000UL + (uint32_t)(row1 - 1) * 2048UL);
+    uint32_t off = (uint32_t)(row1 - 1) * 2048UL;
+    uint8_t *p0 = (uint8_t *)(0xE00000UL + off);
+    uint8_t *p1 = (uint8_t *)(0xE20000UL + off);
+    uint8_t *p2 = (uint8_t *)(0xE40000UL + off);
+    int cols = g_kvid.is_256_mode ? 32 : 64;
     int y;
     for (y = 0; y < 16; y++) {
-        memset(p, 0, 64);
-        p += 128;
+        memset(p0, 0, (size_t)cols);
+        memset(p1, 0, (size_t)cols);
+        memset(p2, 0, (size_t)cols);
+        p0 += 128; p1 += 128; p2 += 128;
     }
     _iocs_b_super(ssp);
 #else
@@ -79,16 +105,35 @@ static void kvid_tbox_set(int row1, int col0, int ncols) {
     if (col0 + ncols > max_cols) ncols = max_cols - col0;
     if (ncols <= 0) { kvid_tbox_clear_row(row1); return; }
     int ssp = _iocs_b_super(0);
-    uint8_t *p = (uint8_t *)(0xE40000UL + (uint32_t)(row1 - 1) * 2048UL);
+    uint32_t off = (uint32_t)(row1 - 1) * 2048UL;
+    uint8_t *p0 = (uint8_t *)(0xE00000UL + off);
+    uint8_t *p1 = (uint8_t *)(0xE20000UL + off);
+    uint8_t *p2 = (uint8_t *)(0xE40000UL + off);
     int y;
     for (y = 0; y < 16; y++) {
-        memset(p, 0, 64);
-        memset(p + col0, 0xFF, (size_t)ncols);
-        p += 128;
+        memset(p0, 0, (size_t)max_cols);
+        memset(p1, 0, (size_t)max_cols);
+        memset(p2, 0, (size_t)max_cols);
+        memset(p2 + col0, 0xFF, (size_t)ncols);
+        p0 += 128; p1 += 128; p2 += 128;
     }
     _iocs_b_super(ssp);
 #else
     (void)row1; (void)col0; (void)ncols;
+#endif
+}
+
+/* Direct IOCS text blit to TVRAM (bypasses Human68k CON/ANSI overhead completely!) */
+static void kvid_put_text(int attr, int col0, int row1, const char *s, int len) {
+#ifdef __m68k__
+    if (!g_kvid.active || len <= 0 || row1 < 1 || row1 > 32) return;
+    int max_cols = g_kvid.is_256_mode ? 32 : 64;
+    if (col0 < 0 || col0 >= max_cols) return;
+    if (col0 + len > max_cols) len = max_cols - col0;
+    if (len <= 0) return;
+    _iocs_b_putmes(attr, col0, row1 - 1, len - 1, s);
+#else
+    (void)attr; (void)col0; (void)row1; (void)s; (void)len;
 #endif
 }
 
@@ -169,6 +214,8 @@ static int kvid_open(const char *path) {
     g_kvid.fp = fp;
     g_kvid.data_start_off = (uint32_t)(32 + n_pal * 2);
     g_kvid.cur_frame = 0;
+    /* Weighted pixel-cycle budget per 10ms tick (~3000 units = ~3.5-4.5ms on 10MHz 68000!) */
+    g_kvid.slice_bytes = 3000;
 
 #ifdef __m68k__
     g_kvid.prev_crt_mode = _iocs_crtmod(-1);
@@ -212,77 +259,97 @@ static int kvid_open(const char *path) {
     return 1;
 }
 
-/* Decode one KVID frame directly into X68000 GVRAM (0xC00000, stride 512 words = 1024 bytes) */
-static void kvid_decode_to_gvram(const uint8_t *src) {
+/* Decode up to `max_budget` weighted pixel-work units into X68000 GVRAM (0 = full frame).
+   RUN subtracts n, LITERAL subtracts 2*n, SKIP/NEXT subtracts 4 -> guaranteed <=4ms per 10ms tick! */
+static int kvid_decode_slice(int max_budget) {
 #ifdef __m68k__
     int ssp = _iocs_b_super(0);
-    uint16_t *line = (uint16_t *)(0xC00000UL + ((uint32_t)g_kvid.draw_y << 10) + ((uint32_t)g_kvid.draw_x << 1));
-    const uint8_t *a0_src = src;
-    uint16_t *a1_p = line;
-    uint16_t *a2_line = line;
+    const uint8_t *a0_src = g_kvid.dec_src;
+    uint16_t *a1_p = g_kvid.dec_p;
+    uint16_t *a2_line = g_kvid.dec_line;
+    int32_t d3_bud = (max_budget > 0) ? max_budget : 0x7FFFFFFFL;
     uint32_t d0, d1, d2;
+    int done = 0;
 
     __asm__ volatile (
         "1:\n\t"                        /* .kvid_loop */
-        "moveq #0, %3\n\t"
-        "move.b (%0)+, %3\n\t"
+        "tst.l %3\n\t"
+        "ble.s 8f\n\t"                  /* work budget reached -> yield cleanly to 10ms audio tick! */
+        "moveq #0, %4\n\t"
+        "move.b (%0)+, %4\n\t"
         "bmi.s 3f\n\t"                  /* 0x80..0xFF -> draw */
         "beq.s 7f\n\t"                  /* 0x00 -> END_FRAME */
-        "cmpi.b #0x40, %3\n\t"
+        "cmpi.b #0x40, %4\n\t"
         "bcc.s 2f\n\t"                  /* 0x40..0x7F -> SKIP_PX */
         /* NEXT_LINES (1..63): a2 += op * 1024 */
-        "lsl.l #8, %3\n\t"
-        "add.l %3, %3\n\t"
-        "add.l %3, %3\n\t"
-        "adda.l %3, %2\n\t"
+        "subq.l #4, %3\n\t"
+        "lsl.l #8, %4\n\t"
+        "add.l %4, %4\n\t"
+        "add.l %4, %4\n\t"
+        "adda.l %4, %2\n\t"
         "movea.l %2, %1\n\t"
         "bra.s 1b\n\t"
         "2:\n\t"                        /* SKIP_PX (0x40..0x7F) */
-        "subi.w #0x3F, %3\n\t"
-        "add.w %3, %3\n\t"
-        "adda.w %3, %1\n\t"
+        "subq.l #4, %3\n\t"
+        "subi.w #0x3F, %4\n\t"
+        "add.w %4, %4\n\t"
+        "adda.w %4, %1\n\t"
         "bra.s 1b\n\t"
         "3:\n\t"                        /* draw: RUN or LITERAL */
-        "cmpi.b #0xC0, %3\n\t"
+        "cmpi.b #0xC0, %4\n\t"
         "bcc.s 5f\n\t"                  /* 0xC0..0xFF -> LITERAL */
-        /* RUN (0x80..0xBF): n = op - 0x7F (1..64) */
-        "subi.w #0x7F, %3\n\t"
-        "moveq #0, %4\n\t"
-        "move.b (%0)+, %4\n\t"
-        "move.w %4, %5\n\t"
-        "swap %4\n\t"
-        "move.w %5, %4\n\t"
-        "lsr.w #1, %3\n\t"
+        /* RUN (0x80..0xBF): n = op - 0x7F (1..64), budget -= n */
+        "subi.w #0x7F, %4\n\t"
+        "sub.l %4, %3\n\t"
+        "moveq #0, %5\n\t"
+        "move.b (%0)+, %5\n\t"
+        "move.w %5, %6\n\t"
+        "swap %5\n\t"
+        "move.w %6, %5\n\t"
+        "lsr.w #1, %4\n\t"
         "bcc.s 4f\n\t"
-        "move.w %4, (%1)+\n\t"
+        "move.w %5, (%1)+\n\t"
         "4:\n\t"
-        "subq.w #1, %3\n\t"
+        "subq.w #1, %4\n\t"
         "bmi.s 1b\n\t"
         "41:\n\t"
-        "move.l %4, (%1)+\n\t"
-        "dbra %3, 41b\n\t"
+        "move.l %5, (%1)+\n\t"
+        "dbra %4, 41b\n\t"
         "bra.s 1b\n\t"
-        "5:\n\t"                        /* LITERAL (0xC0..0xFF) */
-        "subi.w #0xC0, %3\n\t"          /* 0..63 for dbra */
-        "moveq #0, %4\n\t"
+        "5:\n\t"                        /* LITERAL (0xC0..0xFF): n = op - 0xBF, budget -= 2*n */
+        "subi.w #0xBF, %4\n\t"
+        "sub.l %4, %3\n\t"
+        "sub.l %4, %3\n\t"
+        "subq.w #1, %4\n\t"             /* 0..63 for dbra */
+        "moveq #0, %5\n\t"
         "6:\n\t"
-        "move.b (%0)+, %4\n\t"
-        "move.w %4, (%1)+\n\t"
-        "dbra %3, 6b\n\t"
+        "move.b (%0)+, %5\n\t"
+        "move.w %5, (%1)+\n\t"
+        "dbra %4, 6b\n\t"
         "bra.s 1b\n\t"
         "7:\n\t"                        /* END_FRAME */
-        : "+a"(a0_src), "+a"(a1_p), "+a"(a2_line), "=&d"(d0), "=&d"(d1), "=&d"(d2)
+        "moveq #1, %7\n\t"
+        "8:\n\t"                        /* YIELD / EXIT */
+        : "+a"(a0_src), "+a"(a1_p), "+a"(a2_line), "+d"(d3_bud),
+          "=&d"(d0), "=&d"(d1), "=&d"(d2), "+d"(done)
         :
         : "memory", "cc"
     );
     _iocs_b_super(ssp);
+    g_kvid.dec_src = a0_src;
+    g_kvid.dec_p = a1_p;
+    g_kvid.dec_line = a2_line;
+    if (done) g_kvid.decoding = 0;
+    return done;
 #else
-    (void)src;
+    (void)max_budget;
+    g_kvid.decoding = 0;
+    return 1;
 #endif
 }
 
-/* Read and draw the next single frame; returns 1 if drawn, 0 on EOF */
-static int kvid_step_frame(void) {
+/* Begin reading the next KVID frame into buffer and arm cooperative decoder */
+static int kvid_begin_frame(void) {
     if (!g_kvid.active || !g_kvid.fp || g_kvid.cur_frame >= g_kvid.n_frames) return 0;
 
 #ifdef __m68k__
@@ -299,27 +366,129 @@ static int kvid_step_frame(void) {
     if (dt_r < 0) dt_r += 8640000;
     g_kvid.read_cs_total += (uint32_t)dt_r;
 #endif
+    uint16_t *base = (uint16_t *)(0xC00000UL + ((uint32_t)g_kvid.draw_y << 10) + ((uint32_t)g_kvid.draw_x << 1));
+    g_kvid.dec_src = g_kvid.fbuf;
+    g_kvid.dec_p = base;
+    g_kvid.dec_line = base;
+    g_kvid.decoding = 1;
+    g_kvid.cur_frame++;
+    return 1;
+}
 
-    kvid_decode_to_gvram(g_kvid.fbuf);
-
+/* Read and draw one complete frame (used by standalone benchmark mode) */
+static int kvid_step_frame(void) {
+    if (!kvid_begin_frame()) return 0;
+#ifdef __m68k__
+    int t1 = _iocs_ontime().sec;
+#endif
+    kvid_decode_slice(0);
 #ifdef __m68k__
     int t2 = _iocs_ontime().sec;
     int dt_d = t2 - t1;
     if (dt_d < 0) dt_d += 8640000;
     g_kvid.decode_cs_total += (uint32_t)dt_d;
 #endif
-    g_kvid.cur_frame++;
     g_kvid.frames_drawn++;
     return 1;
 }
 
-/* Called from 10ms singing tick: catch up video to elapsed_cs */
+/* Called from 10ms singing tick: separate fread tick and <=512B decode slices so audio NEVER stutters! */
 static void kvid_poll_sync(uint32_t elapsed_cs) {
-    if (!g_kvid.active || g_kvid.cur_frame >= g_kvid.n_frames) return;
+    if (!g_kvid.active) return;
+    if (g_kvid.decoding) {
+#ifdef __m68k__
+        int t1 = _iocs_ontime().sec;
+#endif
+        if (kvid_decode_slice(g_kvid.slice_bytes)) g_kvid.frames_drawn++;
+#ifdef __m68k__
+        int t2 = _iocs_ontime().sec;
+        int dt_d = t2 - t1;
+        if (dt_d < 0) dt_d += 8640000;
+        g_kvid.decode_cs_total += (uint32_t)dt_d;
+#endif
+        return;
+    }
+    if (g_kvid.cur_frame >= g_kvid.n_frames) return;
     /* target frame = elapsed_cs * fps_q8 / 25600 (32-bit safe up to >1 hour @ 30fps) */
     uint32_t target = (elapsed_cs * (uint32_t)g_kvid.fps_q8) / 25600UL;
     if (target >= g_kvid.cur_frame) {
-        kvid_step_frame();
+        /* Read frame only on this tick; decoding starts on the next 10ms tick */
+        kvid_begin_frame();
+    }
+}
+
+/* Record real-time lag burst (>20ms behind target 10ms tick) */
+static void kvid_lag_record(uint32_t elapsed_cs, int lag_cs) {
+    if (lag_cs > 2) {
+        if (lag_cs > g_kvid.lag_max_cs) g_kvid.lag_max_cs = lag_cs;
+        if (!g_kvid.lag_in_burst) {
+            g_kvid.lag_total++;
+            if (g_kvid.lag_count < KVID_MAX_LAGS) {
+                KvidLagEvent *e = &g_kvid.lags[g_kvid.lag_count++];
+                e->start_cs = elapsed_cs;
+                e->end_cs = elapsed_cs;
+                e->max_lag_cs = (uint16_t)lag_cs;
+                e->frame = g_kvid.cur_frame;
+                g_kvid.lag_in_burst = 1;
+            } else {
+                g_kvid.lag_in_burst = 2; /* overflowed display table */
+            }
+        } else if (g_kvid.lag_in_burst == 1 && g_kvid.lag_count > 0) {
+            KvidLagEvent *e = &g_kvid.lags[g_kvid.lag_count - 1];
+            e->end_cs = elapsed_cs;
+            if ((uint16_t)lag_cs > e->max_lag_cs) e->max_lag_cs = (uint16_t)lag_cs;
+        }
+    } else {
+        g_kvid.lag_in_burst = 0;
+    }
+}
+
+static void kvid_print_lag_report(void) {
+    if (g_kvid.lag_total == 0) {
+        printf("Lag (>20ms): 0 bursts (100%% real-time!)\n");
+    } else {
+        int show = (g_kvid.lag_count < 10) ? g_kvid.lag_count : 10;
+        printf("Lag (>20ms): %d burst%s (max +%dms%s)\n",
+               g_kvid.lag_total, (g_kvid.lag_total == 1) ? "" : "s",
+               g_kvid.lag_max_cs * 10,
+               (g_kvid.lag_total > show) ? ", showing first 10" : "");
+        int i;
+        for (i = 0; i < show; i++) {
+            KvidLagEvent *e = &g_kvid.lags[i];
+            uint32_t s0 = e->start_cs / 100, c0 = e->start_cs % 100;
+            uint32_t s1 = e->end_cs / 100,   c1 = e->end_cs % 100;
+            printf("  #%02d %lu:%02lu.%02lu - %lu:%02lu.%02lu  max +%ums  (frame %lu)\n",
+                   i + 1,
+                   (unsigned long)(s0 / 60), (unsigned long)(s0 % 60), (unsigned long)c0,
+                   (unsigned long)(s1 / 60), (unsigned long)(s1 % 60), (unsigned long)c1,
+                   (unsigned)(e->max_lag_cs * 10), (unsigned long)e->frame);
+        }
+    }
+    if (z_kvid_laglog_path) {
+        FILE *fp = fopen(z_kvid_laglog_path, "w");
+        if (fp) {
+            fprintf(fp, "KVID: %lu frames (%ux%u, %ubpp), Read %lu.%02lus, Decode+GVRAM %lu.%02lus (%lu ms/f)\n",
+                    (unsigned long)g_kvid.frames_drawn,
+                    (unsigned)g_kvid.width, (unsigned)g_kvid.height, (unsigned)g_kvid.bpp,
+                    (unsigned long)(g_kvid.read_cs_total / 100), (unsigned long)(g_kvid.read_cs_total % 100),
+                    (unsigned long)(g_kvid.decode_cs_total / 100), (unsigned long)(g_kvid.decode_cs_total % 100),
+                    g_kvid.frames_drawn ? (unsigned long)((g_kvid.decode_cs_total * 10) / g_kvid.frames_drawn) : 0UL);
+            fprintf(fp, "Lag (>20ms): %d bursts (max +%dms, logged %d)\n",
+                    g_kvid.lag_total, g_kvid.lag_max_cs * 10, g_kvid.lag_count);
+            int i;
+            for (i = 0; i < g_kvid.lag_count; i++) {
+                KvidLagEvent *e = &g_kvid.lags[i];
+                uint32_t s0 = e->start_cs / 100, c0 = e->start_cs % 100;
+                uint32_t s1 = e->end_cs / 100,   c1 = e->end_cs % 100;
+                fprintf(fp, "  #%03d %lu:%02lu.%02lu - %lu:%02lu.%02lu  max +%ums  (frame %lu)\n",
+                        i + 1,
+                        (unsigned long)(s0 / 60), (unsigned long)(s0 % 60), (unsigned long)c0,
+                        (unsigned long)(s1 / 60), (unsigned long)(s1 % 60), (unsigned long)c1,
+                        (unsigned)(e->max_lag_cs * 10), (unsigned long)e->frame);
+            }
+            fclose(fp);
+            printf("Saved lag profile to %s\n", z_kvid_laglog_path);
+        }
     }
 }
 

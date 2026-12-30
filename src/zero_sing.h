@@ -207,14 +207,25 @@ static void z_kar_tick_10ms(void);
 static void z_sing_tick_10ms(const uint8_t *a, const uint8_t *b, uint8_t mix,
                              int pitch_q6, int env_q8, int allow_noise) {
     z_fm_frames++;
+    int audio_behind = 0;
 #ifdef __m68k__
     z_fm_next_cs++;
     if (z_fm_next_cs >= 8640000) z_fm_next_cs -= 8640000;
-    for (;;) {
-        int now = _iocs_ontime().sec;
-        int diff = now - z_fm_next_cs;
-        if (diff < -4320000) diff += 8640000;
-        if (diff >= 0) break;
+    {
+        int now0 = _iocs_ontime().sec;
+        int lag0 = now0 - z_fm_next_cs;
+        if (lag0 < -4320000) lag0 += 8640000;
+        kvid_lag_record((uint32_t)z_fm_frames, lag0);
+        if (lag0 > 0) {
+            audio_behind = 1;
+        } else if (lag0 < 0) {
+            for (;;) {
+                int now = _iocs_ontime().sec;
+                int diff = now - z_fm_next_cs;
+                if (diff < -4320000) diff += 8640000;
+                if (diff >= 0) break;
+            }
+        }
     }
 #endif
 
@@ -230,7 +241,7 @@ static void z_sing_tick_10ms(const uint8_t *a, const uint8_t *b, uint8_t mix,
         z_opm_write(0x60 + 0x18 + 4, 127);
         z_opm_write(0x60 + 0x10 + 5, 127);
         z_opm_write(0x60 + 0x18 + 7, 127);
-        kvid_poll_sync((uint32_t)z_fm_frames);
+        if (!audio_behind) kvid_poll_sync((uint32_t)z_fm_frames);
         z_kar_tick_10ms();
         return;
     }
@@ -325,7 +336,7 @@ static void z_sing_tick_10ms(const uint8_t *a, const uint8_t *b, uint8_t mix,
     } else {
         z_opm_write(0x60 + 0x18 + 7, 127);
     }
-    kvid_poll_sync((uint32_t)z_fm_frames);
+    if (!audio_behind) kvid_poll_sync((uint32_t)z_fm_frames);
     z_kar_tick_10ms();
 }
 
@@ -480,6 +491,10 @@ static int     z_kar_active = 0;
 
 static int     z_kar_info_count = 0;
 static int     z_kar_title_hide_at = 0;
+static int     z_kar_prev_split = 0;
+static int     z_kar_wrap_off = 0;
+static int     z_kar_pad1 = 0;
+static int     z_kar_pad2 = 0;
 
 static int z_kar_calc_pad(int byte_len) {
     int cols = g_kvid.is_256_mode ? 32 : 64;
@@ -487,19 +502,27 @@ static int z_kar_calc_pad(int byte_len) {
     return (pad > 0) ? pad : 0;
 }
 
-static void z_kar_print_pad(int byte_len) {
-    int pad = z_kar_calc_pad(byte_len);
-    while (pad-- > 0) putchar(' ');
-}
-
 static void z_kar_clear_title_now(void) {
     if (!g_kvid.active || z_kar_title_hide_at <= 0) return;
     int r_title = g_kvid.is_256_mode ? 6 : 10;
-    printf("\x1b[%d;1H\x1b[K\x1b[%d;1H\x1b[K", r_title, r_title + 1);
-    fflush(stdout);
     kvid_tbox_clear_row(r_title);
     kvid_tbox_clear_row(r_title + 1);
     z_kar_title_hide_at = 0;
+}
+
+/* Draw a byte slice [from..to) of z_kar_sjis in Yellow (attr=2) using direct IOCS blit */
+static void z_kar_blit_range(int attr, int from, int to) {
+    if (to <= from) return;
+    int r_lyric = g_kvid.is_256_mode ? 14 : 26;
+    if (from < z_kar_wrap_off) {
+        int e1 = (to < z_kar_wrap_off) ? to : z_kar_wrap_off;
+        kvid_put_text(attr, z_kar_pad1 + from, r_lyric, (const char *)(z_kar_sjis + from), e1 - from);
+    }
+    if (to > z_kar_wrap_off) {
+        int s2 = (from > z_kar_wrap_off) ? from : z_kar_wrap_off;
+        kvid_put_text(attr, z_kar_pad2 + (s2 - z_kar_wrap_off), r_lyric + 1,
+                      (const char *)(z_kar_sjis + s2), to - s2);
+    }
 }
 
 static void z_kar_tick_10ms(void) {
@@ -560,30 +583,44 @@ static void z_kar_set_lyric(const char *s, int len, int upcoming_notes) {
     z_kar_nchars = nc;
     z_kar_total_notes = (upcoming_notes > 0) ? upcoming_notes : 1;
     z_kar_sung_notes = 0;
+    z_kar_prev_split = 0;
     z_kar_active = (nc > 0);
     if (z_kar_active) {
         if (g_kvid.active) {
             int r_lyric = g_kvid.is_256_mode ? 14 : 26;
             int max_cols = g_kvid.is_256_mode ? 32 : 64;
             if (z_kar_title_hide_at > 0) z_kar_clear_title_now();
-            printf("\x1b[%d;1H\x1b[K\x1b[%d;1H\x1b[K\x1b[%d;1H", r_lyric, r_lyric + 1, r_lyric);
-            int pad = z_kar_calc_pad((int)out);
-            kvid_tbox_set(r_lyric, pad - 1, (int)out + 2);
-            if ((int)out > max_cols) {
-                kvid_tbox_set(r_lyric + 1, 0, (int)out - max_cols + 1);
+            /* Find clean Shift-JIS wrap point <= max_cols */
+            z_kar_wrap_off = out;
+            if (out > max_cols) {
+                int ci;
+                for (ci = nc; ci >= 0; ci--) {
+                    if ((int)z_kar_char_off[ci] <= max_cols) {
+                        z_kar_wrap_off = (int)z_kar_char_off[ci];
+                        break;
+                    }
+                }
+            }
+            z_kar_pad1 = z_kar_calc_pad(z_kar_wrap_off);
+            kvid_tbox_set(r_lyric, z_kar_pad1 - 1, z_kar_wrap_off + 2);
+            kvid_put_text(3, z_kar_pad1, r_lyric, (const char *)z_kar_sjis, z_kar_wrap_off);
+            if (out > z_kar_wrap_off) {
+                int len2 = out - z_kar_wrap_off;
+                z_kar_pad2 = z_kar_calc_pad(len2);
+                kvid_tbox_set(r_lyric + 1, z_kar_pad2 - 1, len2 + 2);
+                kvid_put_text(3, z_kar_pad2, r_lyric + 1, (const char *)(z_kar_sjis + z_kar_wrap_off), len2);
             } else {
+                z_kar_pad2 = 0;
                 kvid_tbox_clear_row(r_lyric + 1);
             }
-            z_kar_print_pad((int)out);
-            printf("\x1b[33m%s\x1b[0m", (const char *)z_kar_sjis);
         } else {
             printf("  >> \x1b[33m%s\x1b[0m", (const char *)z_kar_sjis);
+            fflush(stdout);
         }
-        fflush(stdout);
     }
 }
 
-/* Redraw current karaoke line: [0..split] in Yellow (ESC[32m) + [split..end] in White (ESC[33m) */
+/* Redraw current karaoke line: incremental 1-2 char Yellow blit in -video mode! */
 static void z_kar_advance(void) {
     if (!z_kar_active) return;
     z_kar_sung_notes++;
@@ -591,31 +628,32 @@ static void z_kar_advance(void) {
     if (ci > z_kar_nchars) ci = z_kar_nchars;
     int split = (int)z_kar_char_off[ci];
     if (g_kvid.active) {
-        int r_lyric = g_kvid.is_256_mode ? 14 : 26;
-        printf("\x1b[%d;1H", r_lyric);
-        z_kar_print_pad((int)z_kar_char_off[z_kar_nchars]);
-        printf("\x1b[32m");
+        if (split > z_kar_prev_split) {
+            z_kar_blit_range(2, z_kar_prev_split, split);
+            z_kar_prev_split = split;
+        }
     } else {
         printf("\r  >> \x1b[32m");
+        if (split > 0) fwrite(z_kar_sjis, 1, (size_t)split, stdout);
+        printf("\x1b[33m");
+        if (z_kar_sjis[split]) fputs((const char *)(z_kar_sjis + split), stdout);
+        printf("\x1b[0m");
+        fflush(stdout);
     }
-    if (split > 0) fwrite(z_kar_sjis, 1, (size_t)split, stdout);
-    printf("\x1b[33m");
-    if (z_kar_sjis[split]) fputs((const char *)(z_kar_sjis + split), stdout);
-    printf("\x1b[0m");
-    fflush(stdout);
 }
 
 static void z_kar_finish(void) {
     if (!z_kar_active) return;
     if (g_kvid.active) {
-        int r_lyric = g_kvid.is_256_mode ? 14 : 26;
-        printf("\x1b[%d;1H", r_lyric);
-        z_kar_print_pad((int)z_kar_char_off[z_kar_nchars]);
-        printf("\x1b[32m%s\x1b[0m", (const char *)z_kar_sjis);
+        int end_off = (int)z_kar_char_off[z_kar_nchars];
+        if (end_off > z_kar_prev_split) {
+            z_kar_blit_range(2, z_kar_prev_split, end_off);
+            z_kar_prev_split = end_off;
+        }
     } else {
         printf("\r  >> \x1b[32m%s\x1b[0m\n", (const char *)z_kar_sjis);
+        fflush(stdout);
     }
-    fflush(stdout);
     z_kar_active = 0;
 }
 
@@ -652,6 +690,12 @@ static void z_kar_print_info(const char *s, int len) {
     if (g_kvid.active) {
         int r_title = g_kvid.is_256_mode ? 6 : 10;
         int r_lyric = g_kvid.is_256_mode ? 14 : 26;
+        if (out == 0) {
+            /* Blank '!' line cleanly clears lyric rows and Plane-2 backdrop */
+            kvid_tbox_clear_row(r_lyric);
+            kvid_tbox_clear_row(r_lyric + 1);
+            return;
+        }
         if (g_kvid.is_256_mode && z_kar_info_count == 1 && out > 32) {
             /* Skip long multi-line credits in compact 32-col 256x256 mode */
             z_kar_info_count++;
@@ -661,17 +705,17 @@ static void z_kar_print_info(const char *s, int len) {
         if (z_kar_info_count < 2) {
             /* Auto-hide title slightly above center after 3.5 seconds */
             z_kar_title_hide_at = z_fm_frames + 350;
+        } else {
+            kvid_tbox_clear_row(r_lyric + 1);
         }
         z_kar_info_count++;
-        printf("\x1b[%d;1H\x1b[K", row);
         int pad = z_kar_calc_pad(out);
         kvid_tbox_set(row, pad - 1, out + 2);
-        z_kar_print_pad(out);
-        printf("\x1b[31m%s\x1b[0m", (const char *)buf);
+        kvid_put_text(1, pad, row, (const char *)buf, out);
     } else {
         printf("  \x1b[31m%s\x1b[0m\n", (const char *)buf);
+        fflush(stdout);
     }
-    fflush(stdout);
 }
 
 /* Count singing notes before next '>' lyric line or '!' info line */
