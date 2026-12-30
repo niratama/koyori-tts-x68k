@@ -88,6 +88,32 @@ C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 
 ---
 
+## 常駐キャラクタデバイスドライバ（`koyorid.x`）
+
+`koyorid.x` は、Human68k の常駐キャラクタデバイス（既定デバイス名 `TTS`）として動作する **YM2151 Timer-B（10 ms 割り込み）駆動のバックグラウンド FM 音声合成ドライバ** です。リダイレクトや `COPY` / `TYPE` でテキストを流すだけでプロンプトが即座に戻り、裏で YM2151 が発話します。
+
+```text
+C>koyorid.x                      (TTS デバイスとして常駐)
+C>echo 明日は仕事納めです > TTS  (即座にプロンプトが戻り、裏で発話)
+C>type speech.txt > TTS          (複数行テキストを連続読み上げ)
+C>echo @male > TTS               (男性声へ切替)
+C>echo @female > TTS             (女性声へ戻す)
+C>echo @fmt 120 > TTS            (フォルマント倍率変更: 50〜150%)
+C>echo @stop > TTS               (再生中の発話を即時停止)
+C>koyorid.x -s                   (常駐状態・キュー残量・Timer-B 動作確認)
+C>koyorid.x -r                   (常駐解除・メモリ解放)
+```
+
+| オプション | 説明 |
+|---|---|
+| `-dev <name>` | 登録するキャラクタデバイス名を変更（最大 8 文字、既定 `TTS`。例：`-dev KOYORI`） |
+| `-male` | 初期声質を男性声プリセット（フォルマント 80% / ピッチ 55%）で常駐 |
+| `-formant <pct>` | 初期フォルマント倍率を指定（`-fmt` も可、`50`〜`150`、既定 `100`） |
+| `-s` | 常駐状態・声質・キュー残フレーム数・発話数・Timer-B 割り込み回数を表示 |
+| `-r` | 常駐ドライバを停止し、デバイスチェーンから切り離してメモリを解放（`-u` も可） |
+
+---
+
 ## 歌唱スコアファイル（`-singfile`）文法リファレンス
 
 テキストファイル（最大 16 KB、Shift-JIS / UTF-8 / ASCII 対応）に空白または改行区切りで音符やコマンドを記述します。
@@ -184,6 +210,7 @@ C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 
 ```powershell
 .\build_x68k.ps1
+.\build_koyorid.ps1
 ```
 
 ---

@@ -1,0 +1,1058 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * koyorid_x68k.c - Human68k Resident Character Device Driver (TTS) for Koyori-TTS Zero FM
+ *
+ * Usage:
+ *   koyorid.x [-dev <name>] [-male] [-formant <pct>]   Install TSR driver (default device: TTS)
+ *   koyorid.x -s                                       Show resident driver status
+ *   koyorid.x -r                                       Uninstall resident driver & free RAM
+ *
+ * Once resident:
+ *   echo 明日は仕事納めです > TTS
+ *   echo @male > TTS
+ *   echo @stop > TTS
+ *
+ * Architecture:
+ *   - Dynamically links a Human68k character device header after the kernel NUL device.
+ *   - Device WRITE runs in-memory awa-g2p + Koyori Zero decision tree (zero DOS re-entrancy!)
+ *     and pushes compact 12-byte 10ms FM frames into a 1024-frame ring buffer (~10.2s queue).
+ *   - YM2151 Timer-B ISR (CLKB=0xD9 -> 9.984ms = 100.16Hz via _iocs_opmintst) pops 1 frame
+ *     per 10ms and writes directly to YM2151 I/O (0xE90001/0xE90003) at <2% CPU load!
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef __m68k__
+#include <x68k/dos.h>
+#include <x68k/iocs.h>
+#endif
+
+#ifndef FLASH
+#define FLASH
+#endif
+
+#include "zero_voice.h"
+#include "zero_phrase.h"
+#include "zero_opm_lut.h"
+#include "awa_g2p_sjis.h"
+
+/* ==========================================================================
+ * 1. Compact 10ms FM Frame Ring Buffer (1024 frames = 12 KB = 10.24s)
+ * ========================================================================== */
+#define FMQ_SIZE 1024
+#define FMQ_MASK (FMQ_SIZE - 1)
+
+typedef struct {
+    uint16_t f0_hz;
+    uint8_t  per_a;
+    uint8_t  per_b;
+    uint8_t  mix;
+    uint8_t  v_avg;
+    uint8_t  vf_peak;
+    uint8_t  vf_nfrq;
+    uint8_t  n_peak;
+    uint8_t  n_nfrq;
+    uint8_t  fmt_pct;
+    uint8_t  flags; /* bit0: end-of-utterance */
+} FmQueueFrame;
+
+static FmQueueFrame g_fmq[FMQ_SIZE];
+static volatile uint16_t g_fmq_head = 0; /* producer (device WRITE) */
+static volatile uint16_t g_fmq_tail = 0; /* consumer (Timer-B ISR) */
+static volatile uint8_t  g_opm_active = 0;
+static volatile uint32_t g_total_utts = 0;
+static volatile uint32_t g_total_ticks = 0;
+
+static int g_formant_pct = 100;
+static int g_pitch_pct   = 100;
+
+/* Line input accumulator for character device WRITE */
+static char g_line_buf[512];
+static int  g_line_len = 0;
+
+/* ==========================================================================
+ * 2. Direct YM2151 Hardware I/O (ISR-safe, zero IOCS trap overhead)
+ * ========================================================================== */
+static uint8_t g_opm_cache[256];
+static uint8_t g_opm_valid[256];
+
+static inline void opm_hw_write_raw(uint8_t reg, uint8_t val) {
+#ifdef __m68k__
+    volatile uint8_t *opm_reg = (volatile uint8_t *)0xE90001UL;
+    volatile uint8_t *opm_dat = (volatile uint8_t *)0xE90003UL;
+    while (*opm_dat & 0x80) {}
+    *opm_reg = reg;
+    while (*opm_dat & 0x80) {}
+    *opm_dat = val;
+#else
+    (void)reg; (void)val;
+#endif
+}
+
+static inline void opm_hw_write(uint8_t reg, uint8_t val) {
+    if (g_opm_valid[reg] && g_opm_cache[reg] == val) return;
+    g_opm_valid[reg] = 1;
+    g_opm_cache[reg] = val;
+    opm_hw_write_raw(reg, val);
+}
+
+static inline void opm_hw_write_force(uint8_t reg, uint8_t val) {
+    g_opm_valid[reg] = 1;
+    g_opm_cache[reg] = val;
+    opm_hw_write_raw(reg, val);
+}
+
+static inline uint8_t clamp_tl(int tl) {
+    if (tl < 0) return 0;
+    if (tl > 127) return 127;
+    return (uint8_t)tl;
+}
+
+static void opm_init_ch_env(int ch, uint8_t rl_fb_con, uint8_t m_mul, uint8_t m1_tl, uint8_t m2_tl) {
+    static const uint8_t SLOT_OFF[4] = { 0x00, 0x08, 0x10, 0x18 };
+    int s;
+    opm_hw_write_force((uint8_t)(0x20 + ch), rl_fb_con);
+    for (s = 0; s < 4; s++) {
+        uint8_t op = (uint8_t)(SLOT_OFF[s] + ch);
+        uint8_t tl = (s == 0) ? m1_tl : (s == 1) ? m2_tl : 127;
+        uint8_t mul = (s <= 1) ? m_mul : 1;
+        opm_hw_write_force((uint8_t)(0x40 + op), mul);
+        opm_hw_write_force((uint8_t)(0x60 + op), tl);
+        opm_hw_write_force((uint8_t)(0x80 + op), 0x1F);
+        opm_hw_write_force((uint8_t)(0xA0 + op), 0x00);
+        opm_hw_write_force((uint8_t)(0xC0 + op), 0x00);
+        opm_hw_write_force((uint8_t)(0xE0 + op), 0x0F);
+    }
+}
+
+static void opm_voice_start(void) {
+    static const uint8_t CH_LIST[7] = { 0, 1, 2, 3, 4, 5, 7 };
+    int i;
+    memset(g_opm_valid, 0, sizeof(g_opm_valid));
+    opm_hw_write_force(0x0F, 0x00);
+    for (i = 0; i < 7; i++) opm_hw_write_force(0x08, CH_LIST[i]);
+
+    opm_init_ch_env(0, 0xC4, 1, 46, 36);
+    opm_init_ch_env(1, 0xC4, 1, 46, 36);
+    opm_init_ch_env(2, 0xC4, 1, 38, 38);
+    opm_init_ch_env(3, 0xC7, 1, 127, 127);
+    opm_init_ch_env(4, 0xC4, 0, 38, 38);
+    opm_init_ch_env(5, 0xFC, 1, 16, 127);
+    opm_hw_write_force(0x40 + 0x00 + 5, 1);
+    opm_hw_write_force(0x40 + 0x10 + 5, 12);
+    opm_init_ch_env(7, 0xC7, 1, 127, 127);
+    opm_hw_write_force(0x0F, 0x9C);
+
+    for (i = 0; i <= 5; i++) {
+        opm_hw_write_force((uint8_t)(0x28 + i), 0x38);
+        opm_hw_write_force((uint8_t)(0x30 + i), 0x00);
+    }
+    opm_hw_write_force(0x2F, 0x38);
+    opm_hw_write_force(0x37, 0x00);
+
+    opm_hw_write_force(0x08, 0x78 | 0);
+    opm_hw_write_force(0x08, 0x78 | 1);
+    opm_hw_write_force(0x08, 0x78 | 2);
+    opm_hw_write_force(0x08, 0x40 | 3);
+    opm_hw_write_force(0x08, 0x78 | 4);
+    opm_hw_write_force(0x08, 0x78 | 5);
+    opm_hw_write_force(0x08, 0x40 | 7);
+    g_opm_active = 1;
+}
+
+static void opm_voice_stop(void) {
+    static const uint8_t CH_LIST[7] = { 0, 1, 2, 3, 4, 5, 7 };
+    static const uint8_t SLOT_OFF[4] = { 0x00, 0x08, 0x10, 0x18 };
+    int i, s;
+    for (i = 0; i < 7; i++) {
+        uint8_t ch = CH_LIST[i];
+        for (s = 0; s < 4; s++) opm_hw_write_force((uint8_t)(0x60 + SLOT_OFF[s] + ch), 127);
+        opm_hw_write_force(0x08, ch);
+    }
+    opm_hw_write_force(0x0F, 0x00);
+    g_opm_active = 0;
+}
+
+static inline void opm_set_formant_pair(int f_hz, int base_hz, int tl_common,
+                                        uint8_t even_op, uint8_t odd_op) {
+    int ratio_q8 = (int)(((int32_t)f_hz << 8) / base_hz);
+    int mul_lo = ratio_q8 >> 8;
+    int frac = ratio_q8 & 255;
+    if (mul_lo < 1) { mul_lo = 1; frac = 0; }
+    else if (mul_lo >= 15) { mul_lo = 15; frac = 0; }
+    int mul_hi = (mul_lo < 15) ? (mul_lo + 1) : 15;
+
+    int tl_lo = (frac < 255) ? (tl_common + (int)Z_OPM_GAIN_TL[255 - frac]) : 127;
+    int tl_hi = (frac > 0)   ? (tl_common + (int)Z_OPM_GAIN_TL[frac])       : 127;
+
+    int mul_even, tl_even, mul_odd, tl_odd;
+    if ((mul_lo & 1) == 0) {
+        mul_even = mul_lo; tl_even = tl_lo;
+        mul_odd  = mul_hi; tl_odd  = tl_hi;
+    } else {
+        mul_odd  = mul_lo; tl_odd  = tl_lo;
+        mul_even = mul_hi; tl_even = tl_hi;
+    }
+    opm_hw_write((uint8_t)(0x40 + even_op), (uint8_t)mul_even);
+    opm_hw_write((uint8_t)(0x60 + even_op), clamp_tl(tl_even));
+    opm_hw_write((uint8_t)(0x40 + odd_op),  (uint8_t)mul_odd);
+    opm_hw_write((uint8_t)(0x60 + odd_op),  clamp_tl(tl_odd));
+}
+
+/* Called from YM2151 Timer-B ISR every 9.984ms */
+static void opm_render_queued_frame(const FmQueueFrame *fr) {
+    int f0_hz = (int)fr->f0_hz;
+    if (f0_hz < 80) f0_hz = 80;
+    else if (f0_hz > 590) f0_hz = 590;
+    int kidx = (f0_hz - 80) >> 1;
+    if (kidx > 255) kidx = 255;
+    uint16_t kckf = Z_OPM_KCKF[kidx];
+    uint8_t kc = (uint8_t)(kckf >> 8);
+    uint8_t kf = (uint8_t)(kckf & 0xFF);
+    uint8_t kc_oct = ((kc & 0x70) < 0x70) ? (uint8_t)(kc + 0x10) : kc;
+
+    int v_avg = (int)fr->v_avg;
+    int fmt = (int)fr->fmt_pct;
+    if (v_avg > 3) {
+        int w_b = (int)fr->mix;
+        int w_a = 128 - w_b;
+        const uint8_t *fa = Z_OPM_FORMANT[fr->per_a < Z_OPM_N_PER ? fr->per_a : 0];
+        const uint8_t *fb = Z_OPM_FORMANT[fr->per_b < Z_OPM_N_PER ? fr->per_b : 0];
+        int f_hz[4], f_tl[4], bw_tl[3];
+        int k;
+        for (k = 0; k < 3; k++) {
+            f_hz[k]  = ((fa[k] * w_a + fb[k] * w_b + 64) >> 7) * 20;
+            f_tl[k]  = (fa[4 + k] * w_a + fb[4 + k] * w_b + 64) >> 7;
+            bw_tl[k] = (fa[8 + k] * w_a + fb[8 + k] * w_b + 64) >> 7;
+        }
+        f_hz[3] = ((fa[3] * w_a + fb[3] * w_b + 64) >> 7) * 25;
+        f_tl[3] = (fa[7] * w_a + fb[7] * w_b + 64) >> 7;
+        if (fmt != 100) {
+            for (k = 0; k < 4; k++) f_hz[k] = (f_hz[k] * fmt) / 100;
+        }
+        int vg = v_avg + (v_avg << 1);
+        if (vg > 255) vg = 255;
+        int base_tl = (int)Z_OPM_GAIN_TL[vg] + 3;
+
+        opm_hw_write(0x28, kc);     opm_hw_write(0x30, kf);
+        opm_hw_write(0x29, kc);     opm_hw_write(0x31, kf);
+        opm_hw_write(0x2A, kc);     opm_hw_write(0x32, kf);
+        opm_hw_write(0x2B, kc);     opm_hw_write(0x33, kf);
+        opm_hw_write(0x2C, kc_oct); opm_hw_write(0x34, kf);
+
+        opm_hw_write(0x60 + 0x00 + 0, clamp_tl(bw_tl[0]));
+        opm_hw_write(0x60 + 0x00 + 1, clamp_tl(bw_tl[0]));
+        opm_hw_write(0x60 + 0x08 + 0, clamp_tl(bw_tl[1]));
+        opm_hw_write(0x60 + 0x08 + 1, clamp_tl(bw_tl[1]));
+        opm_hw_write(0x60 + 0x00 + 2, clamp_tl(bw_tl[2]));
+        opm_hw_write(0x60 + 0x08 + 2, clamp_tl(bw_tl[2]));
+
+        opm_set_formant_pair(f_hz[0], f0_hz,      base_tl + f_tl[0],     0x10 + 0, 0x10 + 1);
+        opm_set_formant_pair(f_hz[1], f0_hz,      base_tl + f_tl[1],     0x18 + 0, 0x18 + 1);
+        opm_set_formant_pair(f_hz[2], f0_hz,      base_tl + f_tl[2] + 2, 0x10 + 2, 0x18 + 2);
+        opm_set_formant_pair(f_hz[3], f0_hz << 1, base_tl + f_tl[3] + 7, 0x10 + 4, 0x18 + 4);
+        opm_hw_write(0x60 + 0x18 + 3, clamp_tl(base_tl + (fmt < 90 ? 8 : 11)));
+    } else {
+        opm_hw_write(0x60 + 0x10 + 0, 127);
+        opm_hw_write(0x60 + 0x18 + 0, 127);
+        opm_hw_write(0x60 + 0x10 + 1, 127);
+        opm_hw_write(0x60 + 0x18 + 1, 127);
+        opm_hw_write(0x60 + 0x10 + 2, 127);
+        opm_hw_write(0x60 + 0x18 + 2, 127);
+        opm_hw_write(0x60 + 0x18 + 3, 127);
+        opm_hw_write(0x60 + 0x10 + 4, 127);
+        opm_hw_write(0x60 + 0x18 + 4, 127);
+    }
+
+    if (fr->vf_peak > 4 && v_avg > 3) {
+        int vfg = (int)fr->vf_peak << 2;
+        if (vfg > 255) vfg = 255;
+        uint8_t c1_mul = (fr->vf_nfrq >= 27) ? 14 : 11;
+        opm_hw_write(0x2D, kc_oct);
+        opm_hw_write(0x35, kf);
+        opm_hw_write(0x40 + 0x10 + 5, c1_mul);
+        opm_hw_write(0x60 + 0x10 + 5, clamp_tl((int)Z_OPM_GAIN_TL[vfg] + 24));
+    } else {
+        opm_hw_write(0x60 + 0x10 + 5, 127);
+    }
+
+    if (fr->n_peak > 0) {
+        opm_hw_write(0x0F, (uint8_t)(0x80 | (fr->n_nfrq & 0x1F)));
+        opm_hw_write(0x60 + 0x18 + 7, clamp_tl((int)Z_OPM_GAIN_TL[fr->n_peak] + 24));
+    } else {
+        opm_hw_write(0x60 + 0x18 + 7, 127);
+    }
+}
+
+/* YM2151 Timer-B ISR body (called via asm wrapper registered with _iocs_opmintst) */
+void koyorid_timerb_c(void) {
+    /* Re-arm Timer-B IRQ flag (F-RESET B | IRQEN B | LOAD B = 0x2A) */
+    opm_hw_write_raw(0x14, 0x2A);
+    g_total_ticks++;
+
+    uint16_t tail = g_fmq_tail;
+    if (tail == g_fmq_head) {
+        if (g_opm_active) opm_voice_stop();
+        return;
+    }
+    if (!g_opm_active) opm_voice_start();
+
+    const FmQueueFrame *fr = &g_fmq[tail];
+    opm_render_queued_frame(fr);
+    tail = (uint16_t)((tail + 1) & FMQ_MASK);
+    g_fmq_tail = tail;
+
+    if ((fr->flags & 1) && tail == g_fmq_head) {
+        opm_voice_stop();
+    }
+}
+
+#ifdef __m68k__
+extern void koyorid_timerb_isr(void);
+__asm__(
+    ".text\n\t"
+    ".even\n\t"
+    ".globl koyorid_timerb_isr\n"
+    "koyorid_timerb_isr:\n\t"
+    "movem.l %d0-%d7/%a0-%a6, -(%sp)\n\t"
+    "jsr koyorid_timerb_c\n\t"
+    "movem.l (%sp)+, %d0-%d7/%a0-%a6\n\t"
+    "rte\n\t"
+);
+#endif
+
+/* ==========================================================================
+ * 3. Koyori-TTS Zero FM-Only Frontend (Zero waveform tables, Zero DOS I/O)
+ * ========================================================================== */
+enum { Z_PAUSE = 3, Z_EOS = 255, Z_MASK = 63, Z_ACCENT = 64, Z_NUCLEUS = 128 };
+
+static const uint8_t z_vowel[] = {4,15,33,9,23,1,26,0};
+static const uint8_t z_row_c[] = {0,5,6,7,8,10,11,12,13,14,16,17,18,19,20,21,22,24,25,27,28,29,30,31,32,34,35,36};
+static const uint8_t z_kana_rows[] = {
+    7,0,7,1,7,2,7,3,7,4,88,48,89,49,90,50,91,51,92,52,
+    168,216,177,81,170,218,171,219,172,220,184,32,25,81,6,194,218,187,35,188,
+    36,120,121,122,123,124,64,8,136,65,9,137,42,10,138,67,11,139,68,12,
+    140,104,105,106,107,108,7,208,7,210,7,212,152,153,154,155,156,7,200,7,
+    7,4,5
+};
+static const uint8_t z_alphabet[] = {
+    132,5,7,8,137,10,11,13,143,16,17,0,19,21,151,24,154,27,29,31,161,0,34,0,35,36
+};
+static const uint8_t z_palatal[] = {
+    0,0,0,0,0,6,0,7,0,0,0,12,0,14,0,0,16,18,0,20,0,22,0,0,25,0,0,28,0,30,30,7,0,0,0,0,16
+};
+
+static uint8_t z_toks[512];
+static uint16_t z_tok_pos, z_tok_len;
+static const uint8_t *z_in_ptr;
+static uint8_t z_ch, z_next_vowel, z_last_vowel, z_level;
+static uint8_t z_context[2 * WINDOW + 1];
+static int16_t z_pitch_q4;
+static const uint8_t *z_previous;
+
+/* 5-substep accumulator (2ms x 5 -> 10ms FmQueueFrame) */
+static uint8_t  z_sub;
+static int      z_v_acc, z_n_peak, z_vf_peak, z_lead;
+static uint8_t  z_nfrq_peak, z_vf_nfrq;
+
+static inline uint16_t z_word_at(const uint8_t *p) {
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint8_t z_read_char(void) {
+    uint8_t a = *z_in_ptr;
+    if (a == 0) return 0;
+    z_in_ptr++;
+    if (a < 128) return (a >= 'A' && a <= 'Z') ? (uint8_t)(a + 32) : a;
+
+    if ((a & 0xF0) == 0xE0 && (z_in_ptr[0] & 0xC0) == 0x80 && (z_in_ptr[1] & 0xC0) == 0x80) {
+        uint8_t b = *z_in_ptr++;
+        uint8_t c = *z_in_ptr++;
+        uint16_t u = (uint16_t)(((uint16_t)(a & 15) << 12) | ((uint16_t)(b & 63) << 6) | (c & 63));
+        if (u >= 0x30A1 && u <= 0x30F6) u = (uint16_t)(u - 0x60);
+        if (u == 0x3094) u = 0x3076;
+        else if (u == 0x3095) u = 0x304B;
+        else if (u == 0x3096) u = 0x3051;
+        if (u >= 0x3041 && u <= 0x3093) return (uint8_t)(128 + (u - 0x3041));
+        if (u == 0x3001 || u == 0x3002 || u == 0xFF0C || u == 0xFF0E || u == 0xFF01 || u == 0xFF1F) return ',';
+        if (u == 0x3000 || u == 0x30FB || u == 0xFF0F) return ' ';
+        if (u == 0x30FC) return '-';
+        if (u == 0x2193) return '^';
+        return 127;
+    }
+
+    uint8_t c1 = *z_in_ptr;
+    if (c1 == 0) return 127;
+    z_in_ptr++;
+    if (a == 0x82 && c1 >= 0x9F && c1 <= 0xF1) return (uint8_t)(128 + (c1 - 0x9F));
+    if (a == 0x83 && c1 >= 0x40 && c1 <= 0x96 && c1 != 0x7F) {
+        uint8_t idx = (uint8_t)((c1 >= 0x80) ? (c1 - 0x41) : (c1 - 0x40));
+        if (idx == 83) idx = 53;
+        else if (idx == 84) idx = 10;
+        else if (idx == 85) idx = 16;
+        if (idx <= 82) return (uint8_t)(128 + idx);
+    }
+    if (a == 0x81) {
+        switch (c1) {
+            case 0x40: case 0x45: case 0x5E: return ' ';
+            case 0x41: case 0x42: case 0x43: case 0x44: case 0x48: case 0x49: return ',';
+            case 0x5B: return '-';
+            case 0xAB: return '^';
+        }
+    }
+    return 127;
+}
+
+static inline uint8_t z_roman(uint8_t a) {
+    return (a >= 'a' && a <= 'z') ? z_alphabet[a - 'a'] : 0;
+}
+
+static uint8_t z_read_text_token(void) {
+    if (z_next_vowel) { uint8_t t = z_next_vowel; z_next_vowel = 0; return t; }
+    if (!z_level) { z_ch = z_read_char(); z_level = 1; return Z_PAUSE; }
+    while (z_ch == '|' || z_ch == ' ' || z_ch == '\'') {
+        if (z_ch != '\'') z_level = 1;
+        z_ch = z_read_char();
+    }
+    if (!z_ch) return Z_EOS;
+    if (z_ch == ',' || z_ch == '.' || z_ch == '?' || z_ch == '!' || z_ch == '\n' || z_ch == '\r') {
+        z_ch = z_read_char(); z_level = 1; return Z_PAUSE;
+    }
+    if (z_ch == '-' || z_ch == ':') {
+        z_ch = z_read_char();
+        uint8_t t = z_last_vowel;
+        if (z_ch == '^') { z_ch = z_read_char(); t |= Z_NUCLEUS; }
+        if (z_level == 2) t |= Z_ACCENT;
+        if (t & Z_NUCLEUS) z_level = 3;
+        return t;
+    }
+    if (z_ch >= 128) {
+        uint8_t k = (uint8_t)(z_ch - 128);
+        z_ch = z_read_char();
+        if (k == 34) return 26; /* っ */
+        if (k == 82) {          /* ん */
+            uint8_t t = 1;
+            if (z_ch == '^') { z_ch = z_read_char(); t |= Z_NUCLEUS; }
+            if (z_level == 2) t |= Z_ACCENT;
+            if (t & Z_NUCLEUS) z_level = 3;
+            return t;
+        }
+        uint8_t info = z_kana_rows[k];
+        uint8_t v = z_vowel[info & 7];
+        uint8_t c = z_row_c[info >> 3];
+        if (z_ch >= 128) {
+            uint8_t nk = (uint8_t)(z_ch - 128);
+            if (nk == 66 || nk == 68 || nk == 70) {
+                z_ch = z_read_char();
+                v = (nk == 66) ? 4 : (nk == 68) ? 33 : 23;
+                if (z_palatal[c]) c = z_palatal[c];
+            } else if (nk == 0 || nk == 2 || nk == 4 || nk == 6 || nk == 8) {
+                z_ch = z_read_char();
+                v = z_vowel[nk >> 1];
+            }
+        }
+        z_last_vowel = v;
+        if (z_ch == '^') { z_ch = z_read_char(); v |= Z_NUCLEUS; }
+        if (z_level == 1) z_level = 2;
+        else if (z_level == 2) v |= Z_ACCENT;
+        if (v & Z_NUCLEUS) z_level = 3;
+        if (c) { z_next_vowel = v; return c; }
+        return v;
+    }
+    uint8_t r = z_roman(z_ch);
+    if (!r) { z_ch = z_read_char(); return Z_PAUSE; }
+    uint8_t c0 = z_ch;
+    z_ch = z_read_char();
+    if (r & 128) {
+        uint8_t v = (uint8_t)(r & 127);
+        z_last_vowel = v;
+        if (z_ch == '^') { z_ch = z_read_char(); v |= Z_NUCLEUS; }
+        if (z_level == 1) z_level = 2;
+        else if (z_level == 2) v |= Z_ACCENT;
+        if (v & Z_NUCLEUS) z_level = 3;
+        return v;
+    }
+    if (c0 == 'n' && (z_ch == 'n' || z_ch == '\'' || !(z_roman(z_ch) & 128))) {
+        if (z_ch == 'n' || z_ch == '\'') z_ch = z_read_char();
+        uint8_t t = 1;
+        if (z_ch == '^') { z_ch = z_read_char(); t |= Z_NUCLEUS; }
+        if (z_level == 2) t |= Z_ACCENT;
+        if (t & Z_NUCLEUS) z_level = 3;
+        return t;
+    }
+    if (z_ch == c0 && c0 != 'n') { return 26; }
+    if (c0 == 's' && z_ch == 'h') { z_ch = z_read_char(); r = 30; }
+    else if (c0 == 'c' && z_ch == 'h') { z_ch = z_read_char(); r = 7; }
+    else if (c0 == 't' && z_ch == 's') { z_ch = z_read_char(); r = 32; }
+    else if (z_ch == 'y' && z_palatal[r]) { z_ch = z_read_char(); r = z_palatal[r]; }
+    return r;
+}
+
+static int z_parse_text(const char *s) {
+    z_in_ptr = (const uint8_t *)s;
+    z_ch = 0; z_next_vowel = 0; z_last_vowel = 4; z_level = 0;
+    z_tok_len = 0; z_tok_pos = 0;
+    while (z_tok_len < 510) {
+        uint8_t t = z_read_text_token();
+        z_toks[z_tok_len++] = t;
+        if (t == Z_EOS) return 1;
+    }
+    z_toks[z_tok_len++] = Z_EOS;
+    return 1;
+}
+
+static const uint8_t *z_select_leaf(uint8_t l, uint8_t p, uint8_t r) {
+    const uint8_t *a = nodes + z_word_at(root + 2 * p);
+    for (;;) {
+        uint8_t q = *a++, yes;
+        if (q == 255) return a;
+        if (q < 74) yes = (q < 37) ? (l == q) : (r == q - 37);
+        else yes = (uint8_t)((flags[(q < 82) ? l : r] & (1U << ((q - 74) & 7))) != 0);
+        if (yes) a += z_word_at(a);
+        a += 2;
+    }
+}
+
+static void z_push_2ms(const uint8_t *a, const uint8_t *b, uint8_t mix, int16_t pitch_q4) {
+    int ga_v = ((int)a[2] * (128 - mix) + 64) >> 7;
+    int gb_v = ((int)b[2] * mix + 64) >> 7;
+    int ga_n = ((int)a[3] * (128 - mix) + 64) >> 7;
+    int gb_n = ((int)b[3] * mix + 64) >> 7;
+    int v_sum = ga_v + gb_v;
+    int n_sum = ga_n + gb_n;
+    if (z_lead && v_sum == 0 && n_sum == 0) return;
+    z_lead = 0;
+
+    z_v_acc += v_sum;
+    uint8_t cur_nfrq = (ga_n >= gb_n)
+        ? Z_OPM_NFRQ[a[1] < Z_OPM_N_APER ? a[1] : 0]
+        : Z_OPM_NFRQ[b[1] < Z_OPM_N_APER ? b[1] : 0];
+    if (n_sum > 16 && n_sum > v_sum) {
+        int net_n = n_sum - v_sum;
+        if (net_n > z_n_peak) { z_n_peak = net_n; z_nfrq_peak = cur_nfrq; }
+    }
+    if (v_sum > 4 && n_sum > 14 && (n_sum << 1) > v_sum) {
+        int vf = n_sum - (v_sum >> 1);
+        if (vf > z_vf_peak) { z_vf_peak = vf; z_vf_nfrq = cur_nfrq; }
+    }
+
+    z_sub++;
+    if (z_sub < 5) return;
+    z_sub = 0;
+
+    uint16_t head = g_fmq_head;
+    uint16_t next = (uint16_t)((head + 1) & FMQ_MASK);
+    if (next == g_fmq_tail) {
+        /* Queue full: drop frame safely without blocking inside DOS WRITE */
+        z_v_acc = 0; z_n_peak = 0; z_vf_peak = 0;
+        return;
+    }
+    int f0_hz = (int)(((uint32_t)pitch_q4 * 125UL + 512UL) >> 10);
+    if (g_pitch_pct != 100) f0_hz = (f0_hz * g_pitch_pct) / 100;
+    if (f0_hz < 80) f0_hz = 80;
+    else if (f0_hz > 590) f0_hz = 590;
+
+    FmQueueFrame *fr = &g_fmq[head];
+    fr->f0_hz   = (uint16_t)f0_hz;
+    fr->per_a   = a[0];
+    fr->per_b   = b[0];
+    fr->mix     = mix;
+    fr->v_avg   = (uint8_t)((z_v_acc + 2) / 5);
+    fr->vf_peak = (uint8_t)(z_vf_peak > 255 ? 255 : z_vf_peak);
+    fr->vf_nfrq = z_vf_nfrq;
+    fr->n_peak  = (uint8_t)(z_n_peak > 255 ? 255 : z_n_peak);
+    fr->n_nfrq  = z_nfrq_peak;
+    fr->fmt_pct = (uint8_t)g_formant_pct;
+    fr->flags   = 0;
+    g_fmq_head  = next;
+
+    z_v_acc = 0; z_n_peak = 0; z_vf_peak = 0;
+}
+
+static void z_speak_phone_fm(void) {
+    uint8_t p = z_context[WINDOW] & Z_MASK;
+    const uint8_t *leaf = z_select_leaf(z_context[WINDOW - 1] & Z_MASK, p, z_context[WINDOW + 1] & Z_MASK);
+    int16_t begin = leaf[1], end = leaf[2], dur = 0;
+    uint8_t pattern = 0;
+    uint8_t lo = WINDOW, hi = WINDOW, j;
+    while (lo && (z_context[lo] & Z_MASK) != Z_PAUSE) --lo;
+    while (hi < 2 * WINDOW && (z_context[hi] & Z_MASK) != Z_PAUSE) ++hi;
+    for (j = 0; j <= 2 * WINDOW; ++j) {
+        uint8_t tok = z_context[j];
+        uint8_t kind = (j < lo || j > hi || (tok & Z_MASK) == Z_PAUSE) ? 0 :
+                       (tok & Z_NUCLEUS) ? 3 : (tok & Z_ACCENT) ? 2 : 1;
+        if (PHR_POS(j)) pattern = (uint8_t)((pattern << 2) | kind);
+        const uint8_t *w = prosody + j * 12 + 3 * kind;
+        begin += (int8_t)w[0];
+        end   += (int8_t)w[1];
+        dur   += (int8_t)w[2];
+    }
+    pattern = (uint8_t)(pattern - ((pattern >> 2) & 60));
+    int8_t delta = phrase_delta[pattern];
+    begin += delta;
+    end   += delta;
+    if (dur < -28) dur = -28;
+    if (dur > 36)  dur = 36;
+    int16_t len = (int16_t)(((int16_t)leaf[0] * (64 + dur) + 32) >> 6);
+    if (len < 8)   len = 8;
+    if (len > 240) len = 240;
+    leaf += 3;
+
+    uint16_t inc = (uint16_t)((KNOTS * 8192U) / (uint16_t)len);
+    uint16_t pos = (uint16_t)(inc >> 1);
+    int32_t target_q8 = (int32_t)begin << 8;
+    int16_t step_q8 = (int16_t)(((int16_t)(end - begin) << 8) / len);
+    uint8_t i;
+    for (i = 0; i < (uint8_t)len; ++i, pos = (uint16_t)(pos + inc), target_q8 += step_q8) {
+        int16_t target = (int16_t)(target_q8 >> 8);
+        if (target < 80)  target = 80;
+        if (target > 239) target = 239;
+        z_pitch_q4 = (int16_t)(z_pitch_q4 + (((target << 4) - z_pitch_q4 + 4) >> 3));
+        int16_t t = (int16_t)((pos >> 6) - 64);
+        if (t > (KNOTS - 1) * 128) t = (KNOTS - 1) * 128;
+        uint8_t index = (t < 0) ? 0 : (uint8_t)(t >> 7);
+        const uint8_t *a = leaf + index * 4;
+        const uint8_t *b = (t & 127) ? (a + 4) : a;
+        if (t < 0) {
+            b = a;
+            if (z_previous) a = z_previous;
+        }
+        z_push_2ms(a, b, (uint8_t)(t & 127), z_pitch_q4);
+    }
+    z_previous = leaf + 4 * (KNOTS - 1);
+}
+
+static uint8_t z_next_phone(uint8_t *finished) {
+    if (*finished || z_tok_pos >= z_tok_len) return Z_PAUSE;
+    uint8_t token = z_toks[z_tok_pos++];
+    if ((token & Z_MASK) > 36) { *finished = 1; return Z_PAUSE; }
+    if ((token & Z_MASK) == 0 || (token & Z_MASK) == 2) {
+        token = (uint8_t)(token + (((token & Z_MASK) == 0) ? 15 : 31));
+    }
+    return token;
+}
+
+static int should_use_awa_g2p(const char *text) {
+    const uint8_t *s = (const uint8_t *)text;
+    int has_kana = 0, has_alpha = 0, has_upper = 0, has_non_romaji = 0, has_accent = 0;
+    while (*s) {
+        uint8_t c = s[0];
+        if (c < 0x80) {
+            if (c >= '0' && c <= '9') return 1;
+            if (c == '^') has_accent = 1;
+            else if (c >= 'A' && c <= 'Z') { has_alpha = 1; has_upper = 1; }
+            else if (c >= 'a' && c <= 'z') {
+                has_alpha = 1;
+                if (c == 'l' || c == 'v' || c == 'q' || c == 'x') has_non_romaji = 1;
+            }
+            s++;
+            continue;
+        }
+        if ((c & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+            uint16_t u = (uint16_t)(((uint16_t)(c & 15) << 12) | ((uint16_t)(s[1] & 63) << 6) | (s[2] & 63));
+            if ((u >= 0x4E00 && u <= 0x9FFF) || u == 0x3005 || (u >= 0xFF10 && u <= 0xFF5A)) return 1;
+            if (u >= 0x3041 && u <= 0x30FA) has_kana = 1;
+            s += 3;
+            continue;
+        }
+        uint8_t c1 = s[1];
+        if (!c1) break;
+        if ((c >= 0x88 && c <= 0x9F) || (c >= 0xE0 && c <= 0xFC)) return 1;
+        if (c == 0x82 && c1 >= 0x4F && c1 <= 0x9A) return 1;
+        if ((c == 0x82 && c1 >= 0x9F && c1 <= 0xF1) || (c == 0x83 && c1 >= 0x40 && c1 <= 0x96)) has_kana = 1;
+        s += 2;
+    }
+    if (has_kana && has_alpha) return 1;
+    if (has_alpha && !has_accent && (has_upper || has_non_romaji)) return 1;
+    return 0;
+}
+
+static int g2p_to_koyori_utf8(const char *input, char *out, int max_out, int force_g2p) {
+    static uint32_t cp[G2P_MAX_CP];
+    int n = awa_g2p_convert_cp_ex(input, cp, G2P_MAX_CP, force_g2p);
+    int i, pos = 0;
+    int has_kana = 0, has_acc = 0, last_was_kana = 0;
+
+    for (i = 0; i < n && pos < max_out - 4; i++) {
+        uint32_t u = cp[i];
+        if (u >= 0x30A1u && u <= 0x30F6u) u -= 0x60u;
+        if (u >= 0x3041u && u <= 0x3096u) {
+            out[pos++] = (char)(0xE0u | (u >> 12));
+            out[pos++] = (char)(0x80u | ((u >> 6) & 0x3Fu));
+            out[pos++] = (char)(0x80u | (u & 0x3Fu));
+            has_kana = 1;
+            last_was_kana = 1;
+        } else if (u == 0x30FCu) {
+            if (last_was_kana) out[pos++] = '-';
+        } else if (u == '\'' || u == '^' || u == 0x2193u) {
+            if (has_kana && !has_acc) {
+                out[pos++] = '^';
+                has_acc = 1;
+            }
+            last_was_kana = 0;
+        } else if (u == '/' || u == ' ' || u == 0x3000u || u == 0x30FBu) {
+            out[pos++] = ' ';
+            has_kana = 0; has_acc = 0; last_was_kana = 0;
+        } else if (u == 0x3001u || u == ',' || u == '_' || u == 0xFF0Cu) {
+            out[pos++] = ',';
+            has_kana = 0; has_acc = 0; last_was_kana = 0;
+        } else if (u == 0x3002u || u == '.' || u == '!' || u == 0xFF01u || u == 0xFF0Eu) {
+            out[pos++] = '.';
+            has_kana = 0; has_acc = 0; last_was_kana = 0;
+        } else if (u == '?' || u == 0xFF1Fu) {
+            out[pos++] = '?';
+            has_kana = 0; has_acc = 0; last_was_kana = 0;
+        }
+    }
+    out[pos] = '\0';
+    return pos;
+}
+
+static void koyorid_enqueue_line(const char *line) {
+    while (*line == ' ' || *line == '\t') line++;
+    if (!*line) return;
+
+    /* Inline control commands */
+    if (line[0] == '@') {
+        if (strncmp(line, "@male", 5) == 0) { g_formant_pct = 80; g_pitch_pct = 55; return; }
+        if (strncmp(line, "@female", 7) == 0) { g_formant_pct = 100; g_pitch_pct = 100; return; }
+        if (strncmp(line, "@stop", 5) == 0) {
+            g_fmq_head = g_fmq_tail;
+            return;
+        }
+        if (strncmp(line, "@fmt", 4) == 0) {
+            const char *p = line + 4;
+            while (*p == ' ' || *p == '\t') p++;
+            int v = 0;
+            while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+            if (v >= 50 && v <= 150) g_formant_pct = v;
+            return;
+        }
+    }
+
+    static char g2p_utf8[768];
+    const char *src = line;
+    if (should_use_awa_g2p(line)) {
+        g2p_to_koyori_utf8(line, g2p_utf8, (int)sizeof(g2p_utf8), 1);
+        src = g2p_utf8;
+    }
+    if (!z_parse_text(src)) return;
+
+    z_pitch_q4 = 154 * 16;
+    z_previous = NULL;
+    z_sub = 0; z_v_acc = 0; z_n_peak = 0; z_vf_peak = 0; z_lead = 1;
+    z_nfrq_peak = 26; z_vf_nfrq = 24;
+
+    uint8_t j, pending = 0, finished = 0;
+    for (j = 0; j < WINDOW; ++j) z_context[j] = Z_PAUSE;
+    for (j = WINDOW; j <= 2 * WINDOW; ++j) {
+        z_context[j] = z_next_phone(&finished);
+        if (!finished) pending++;
+    }
+    while (pending) {
+        z_speak_phone_fm();
+        for (j = 0; j < 2 * WINDOW; ++j) z_context[j] = z_context[j + 1];
+        z_context[2 * WINDOW] = z_next_phone(&finished);
+        if (finished) pending--;
+    }
+    /* Mark last queued frame as end-of-utterance so OPM mutes cleanly when idle */
+    if (g_fmq_head != g_fmq_tail) {
+        g_fmq[(g_fmq_head - 1) & FMQ_MASK].flags |= 1;
+        g_total_utts++;
+    }
+}
+
+/* ==========================================================================
+ * 4. Human68k Character Device Header + Strategy / Interrupt Stub
+ * ========================================================================== */
+#define KOYORID_MAGIC 0x4B595244UL /* "KYRD" */
+
+typedef struct __attribute__((packed)) {
+    uint32_t next_dev;
+    uint16_t attr;
+    uint32_t strategy;
+    uint32_t interrupt;
+    char     name[8];
+} HumanDevHdr;
+
+typedef struct __attribute__((packed)) {
+    HumanDevHdr hdr;
+    uint32_t    magic;
+    uint32_t    psp_addr;
+    uint32_t    res_bytes;
+    volatile uint16_t *p_head;
+    volatile uint16_t *p_tail;
+    volatile uint32_t *p_utts;
+    volatile uint32_t *p_ticks;
+    int               *p_fmt_pct;
+    int               *p_pitch_pct;
+    void             (*p_stop_fn)(void);
+} KoyoriDevBlock;
+
+typedef struct __attribute__((packed)) {
+    uint8_t  len;
+    uint8_t  unit;
+    uint8_t  cmd;
+    uint8_t  err_lo;
+    uint8_t  err_hi;
+    uint8_t  reserved[8];
+    uint8_t  media;
+    uint32_t buf_addr;
+    uint32_t count;
+} HumanReqHdr;
+
+HumanReqHdr *g_req_hdr = NULL;
+
+static void koyorid_dev_flush_line(void) {
+    if (g_line_len > 0) {
+        g_line_buf[g_line_len] = '\0';
+        koyorid_enqueue_line(g_line_buf);
+        g_line_len = 0;
+    }
+}
+
+void koyorid_dev_interrupt_c(void) {
+    HumanReqHdr *req = g_req_hdr;
+    if (!req) return;
+    req->err_lo = 0;
+    req->err_hi = 0;
+
+    switch (req->cmd) {
+        case 0x08: /* OUTPUT */
+        case 0x09: /* OUTPUT WITH VERIFY */ {
+            const uint8_t *src = (const uint8_t *)req->buf_addr;
+            uint32_t n = req->count;
+            uint32_t i;
+            for (i = 0; i < n; i++) {
+                uint8_t c = src[i];
+                if (c == '\r' || c == '\n' || c == 0x1A) {
+                    koyorid_dev_flush_line();
+                } else if (g_line_len < (int)sizeof(g_line_buf) - 1) {
+                    g_line_buf[g_line_len++] = (char)c;
+                }
+            }
+            break;
+        }
+        case 0x0A: /* OUTPUT STATUS (always ready) */
+        case 0x0B: /* OUTPUT FLUSH */
+        case 0x0D: /* OPEN */
+            break;
+        case 0x0E: /* CLOSE */
+            koyorid_dev_flush_line();
+            break;
+        default:
+            break;
+    }
+}
+
+#ifdef __m68k__
+extern void koyorid_dev_strategy(void);
+extern void koyorid_dev_interrupt(void);
+__asm__(
+    ".text\n\t"
+    ".even\n\t"
+    ".globl koyorid_dev_strategy\n"
+    "koyorid_dev_strategy:\n\t"
+    "move.l %a5, g_req_hdr\n\t"
+    "rts\n\t"
+    ".even\n\t"
+    ".globl koyorid_dev_interrupt\n"
+    "koyorid_dev_interrupt:\n\t"
+    "movem.l %d0-%d7/%a0-%a6, -(%sp)\n\t"
+    "jsr koyorid_dev_interrupt_c\n\t"
+    "movem.l (%sp)+, %d0-%d7/%a0-%a6\n\t"
+    "rts\n\t"
+);
+#endif
+
+static void koyorid_shutdown_hw(void) {
+#ifdef __m68k__
+    opm_hw_write_raw(0x14, 0x30); /* stop Timer-A/B & clear flags */
+    _iocs_opmintst(0);
+    opm_voice_stop();
+    g_fmq_head = g_fmq_tail;
+#endif
+}
+
+static KoyoriDevBlock g_dev_blk;
+
+/* ==========================================================================
+ * 5. Human68k NUL Device Chain Scan / Install / Uninstall / CLI
+ * ========================================================================== */
+#ifdef __m68k__
+extern char _end[];
+
+static HumanDevHdr *find_nul_device(void) {
+    uint32_t addr;
+    for (addr = 0x006800UL; addr < 0x018000UL; addr += 2) {
+        HumanDevHdr *h = (HumanDevHdr *)addr;
+        if ((h->attr & 0x8004) == 0x8004 &&
+            memcmp(h->name, "NUL     ", 8) == 0 &&
+            h->next_dev > 0x006800UL && h->next_dev < 0xC00000UL) {
+            return h;
+        }
+    }
+    return NULL;
+}
+
+static KoyoriDevBlock *find_resident(HumanDevHdr *nul, HumanDevHdr **prev_out) {
+    HumanDevHdr *prev = nul;
+    uint32_t cur_addr = nul->next_dev;
+    int guard = 0;
+    while (cur_addr != 0xFFFFFFFFUL && cur_addr > 0x006800UL && cur_addr < 0xC00000UL && guard++ < 128) {
+        KoyoriDevBlock *blk = (KoyoriDevBlock *)cur_addr;
+        if (blk->magic == KOYORID_MAGIC) {
+            if (prev_out) *prev_out = prev;
+            return blk;
+        }
+        prev = &blk->hdr;
+        cur_addr = blk->hdr.next_dev;
+    }
+    return NULL;
+}
+#endif
+
+static void print_help(void) {
+    printf("Koyori-TTS Zero Resident FM Driver for X68000 (koyorid.x v0.1)\n");
+    printf("Usage:\n");
+    printf("  koyorid.x [-dev <name>] [-male] [-formant <pct>]  Install TSR (default: TTS)\n");
+    printf("  koyorid.x -s                                      Show resident status\n");
+    printf("  koyorid.x -r                                      Uninstall resident driver\n");
+    printf("Examples after installing:\n");
+    printf("  echo 明日は仕事納めです > TTS\n");
+    printf("  echo @male > TTS\n");
+    printf("  echo @stop > TTS\n");
+}
+
+int main(int argc, char **argv) {
+    int opt_remove = 0, opt_status = 0;
+    const char *dev_name = "TTS";
+    int i;
+
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "-help") == 0 || strcmp(argv[i], "-?") == 0) {
+            print_help();
+            return 0;
+        } else if (strcmp(argv[i], "-r") == 0 || strcmp(argv[i], "-u") == 0) {
+            opt_remove = 1;
+        } else if (strcmp(argv[i], "-s") == 0) {
+            opt_status = 1;
+        } else if (strcmp(argv[i], "-male") == 0) {
+            g_formant_pct = 80;
+            g_pitch_pct = 55;
+        } else if ((strcmp(argv[i], "-formant") == 0 || strcmp(argv[i], "-fmt") == 0) && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v >= 50 && v <= 150) g_formant_pct = v;
+        } else if (strcmp(argv[i], "-dev") == 0 && i + 1 < argc) {
+            dev_name = argv[++i];
+        }
+    }
+
+#ifdef __m68k__
+    int ssp = _iocs_b_super(0);
+    HumanDevHdr *nul = find_nul_device();
+    if (!nul) {
+        _iocs_b_super(ssp);
+        printf("Error: could not locate Human68k NUL device chain.\n");
+        return 1;
+    }
+    HumanDevHdr *prev = NULL;
+    KoyoriDevBlock *res = find_resident(nul, &prev);
+
+    if (opt_status) {
+        if (!res) {
+            _iocs_b_super(ssp);
+            printf("koyorid.x is NOT resident.\n");
+            return 0;
+        }
+        char dname[9];
+        memcpy(dname, res->hdr.name, 8);
+        dname[8] = '\0';
+        uint16_t qlen = (uint16_t)((*res->p_head - *res->p_tail) & FMQ_MASK);
+        uint32_t utts = *res->p_utts;
+        uint32_t ticks = *res->p_ticks;
+        uint32_t rbytes = res->res_bytes;
+        int fmt = *res->p_fmt_pct;
+        int pit = *res->p_pitch_pct;
+        _iocs_b_super(ssp);
+        printf("koyorid.x resident: device=[%s] (%lu bytes)\n", dname, (unsigned long)rbytes);
+        printf("  Voice: formant=%d%%, pitch=%d%% | Queued=%u frames | Spoken=%lu | TimerB=%lu\n",
+               fmt, pit, (unsigned)qlen, (unsigned long)utts, (unsigned long)ticks);
+        return 0;
+    }
+
+    if (opt_remove) {
+        if (!res) {
+            _iocs_b_super(ssp);
+            printf("koyorid.x is not resident.\n");
+            return 1;
+        }
+        res->p_stop_fn();
+        prev->next_dev = res->hdr.next_dev;
+        void *psp = (void *)res->psp_addr;
+        _iocs_b_super(ssp);
+        _dos_mfree(psp);
+        printf("koyorid.x uninstalled and memory freed.\n");
+        return 0;
+    }
+
+    if (res) {
+        _iocs_b_super(ssp);
+        printf("koyorid.x is already resident (use -r to uninstall, -s for status).\n");
+        return 1;
+    }
+
+    /* Populate Human68k character device header */
+    memset(&g_dev_blk, 0, sizeof(g_dev_blk));
+    g_dev_blk.hdr.attr      = 0x8000; /* Character device */
+    g_dev_blk.hdr.strategy  = (uint32_t)koyorid_dev_strategy;
+    g_dev_blk.hdr.interrupt = (uint32_t)koyorid_dev_interrupt;
+    memset(g_dev_blk.hdr.name, ' ', 8);
+    for (i = 0; i < 8 && dev_name[i]; i++) {
+        char c = dev_name[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+        g_dev_blk.hdr.name[i] = c;
+    }
+
+    struct dos_psp *psp = _dos_getpdb();
+    uint32_t psp_base = (uint32_t)psp;
+    uint32_t prg_len  = (uint32_t)_end - (psp_base + 0xF0UL);
+
+    g_dev_blk.magic       = KOYORID_MAGIC;
+    g_dev_blk.psp_addr    = psp_base;
+    g_dev_blk.res_bytes   = prg_len;
+    g_dev_blk.p_head      = &g_fmq_head;
+    g_dev_blk.p_tail      = &g_fmq_tail;
+    g_dev_blk.p_utts      = &g_total_utts;
+    g_dev_blk.p_ticks     = &g_total_ticks;
+    g_dev_blk.p_fmt_pct   = &g_formant_pct;
+    g_dev_blk.p_pitch_pct = &g_pitch_pct;
+    g_dev_blk.p_stop_fn   = koyorid_shutdown_hw;
+
+    /* Link into Human68k device chain right after NUL */
+    g_dev_blk.hdr.next_dev = nul->next_dev;
+    nul->next_dev          = (uint32_t)&g_dev_blk.hdr;
+
+    /* Arm YM2151 Timer-B (CLKB=0xD9 -> 9.984ms = 100.16 Hz) via _iocs_opmintst */
+    opm_hw_write_raw(0x14, 0x30);
+    _iocs_opmintst(koyorid_timerb_isr);
+    opm_hw_write_raw(0x12, 0xD9);
+    opm_hw_write_raw(0x14, 0x2A);
+
+    _iocs_b_super(ssp);
+
+    char dname[9];
+    memcpy(dname, g_dev_blk.hdr.name, 8);
+    dname[8] = '\0';
+    printf("koyorid.x installed: device=[%s] (%lu bytes, YM2151 Timer-B 10ms FM)\n",
+           dname, (unsigned long)prg_len);
+    _dos_keeppr((int)prg_len, 0);
+#else
+    (void)opt_remove; (void)opt_status; (void)dev_name;
+    printf("koyorid.x is X68000 (Human68k) only.\n");
+    return 0;
+#endif
+}
