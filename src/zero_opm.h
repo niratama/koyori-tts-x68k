@@ -18,6 +18,8 @@
 #include "zero_opm_lut.h"
 
 static int z_fm_mode = 0;
+static int z_fm_formant_pct = 100; /* 50..150: 80=male, 100=female(default), 120=child */
+static int z_fm_pitch_pct = 100;   /* 40..200: 55=male speech, 100=default */
 static uint8_t z_fm_sub = 0;
 static int z_fm_frames = 0;
 static int z_fm_v_acc = 0;
@@ -223,6 +225,7 @@ static void z_opm_step_2ms(const uint8_t *a, const uint8_t *b, uint8_t mix, uint
 
     /* 1. Pitch F0 (Hz): z_pitch_q4 is Q4 phase-inc/sample at 16kHz mod 8192 -> Hz = pitch_q4 * 125 / 1024 */
     int f0_hz = (int)(((uint32_t)pitch_q4 * 125UL + 512UL) >> 10);
+    if (z_fm_pitch_pct != 100) f0_hz = (f0_hz * z_fm_pitch_pct) / 100;
     if (f0_hz < 80) f0_hz = 80;
     else if (f0_hz > 590) f0_hz = 590;
     int kidx = (f0_hz - 80) >> 1;
@@ -250,6 +253,9 @@ static void z_opm_step_2ms(const uint8_t *a, const uint8_t *b, uint8_t mix, uint
         }
         f_hz[3] = ((fa[3] * w_a + fb[3] * w_b + 64) >> 7) * 25;
         f_tl[3] = (fa[7] * w_a + fb[7] * w_b + 64) >> 7;
+        if (z_fm_formant_pct != 100) {
+            for (k = 0; k < 4; k++) f_hz[k] = (f_hz[k] * z_fm_formant_pct) / 100;
+        }
 
         int vg = v_avg + (v_avg << 1); /* 3x: preserves natural accent dynamics without clipping */
         if (vg > 255) vg = 255;
@@ -277,8 +283,8 @@ static void z_opm_step_2ms(const uint8_t *a, const uint8_t *b, uint8_t mix, uint
         z_opm_set_formant_pair(f_hz[2], f0_hz, base_tl + f_tl[2] + 2, 0x10 + 2, 0x18 + 2);
         /* F4: Ch4 C1 (even) & Ch4 C2 (odd) at base 2*F0 */
         z_opm_set_formant_pair(f_hz[3], f0_hz << 1, base_tl + f_tl[3] + 7, 0x10 + 4, 0x18 + 4);
-        /* F0 body: Ch3 C2 (warm fundamental without muddying nasals) */
-        z_opm_write(0x60 + 0x18 + 3, z_clamp_tl(base_tl + 11));
+        /* F0 body: Ch3 C2 (extra chest warmth for male formant scaling) */
+        z_opm_write(0x60 + 0x18 + 3, z_clamp_tl(base_tl + (z_fm_formant_pct < 90 ? 8 : 11)));
     } else {
         z_opm_write(0x60 + 0x10 + 0, 127);
         z_opm_write(0x60 + 0x18 + 0, 127);
