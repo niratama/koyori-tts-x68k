@@ -21,18 +21,86 @@
  *     per 10ms and writes directly to YM2151 I/O (0xE90001/0xE90003) at <2% CPU load!
  */
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include <stddef.h>
 
 #ifdef __m68k__
 #include <x68k/dos.h>
 #include <x68k/iocs.h>
 #endif
 
+/* Minimal zero-libc memory/string primitives (saves ~55 KB of newlib bloat!) */
+void *memcpy(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    while (n--) *d++ = *s++;
+    return dst;
+}
+
+void *memset(void *dst, int c, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    while (n--) *d++ = (uint8_t)c;
+    return dst;
+}
+
+int memcmp(const void *a, const void *b, size_t n) {
+    const uint8_t *p = (const uint8_t *)a;
+    const uint8_t *q = (const uint8_t *)b;
+    while (n--) {
+        if (*p != *q) return (int)*p - (int)*q;
+        p++; q++;
+    }
+    return 0;
+}
+
+int strcmp(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (int)(uint8_t)*a - (int)(uint8_t)*b;
+}
+
+static int k_strncmp(const char *a, const char *b, int n) {
+    while (n-- > 0) {
+        if (*a != *b) return (int)(uint8_t)*a - (int)(uint8_t)*b;
+        if (!*a) return 0;
+        a++; b++;
+    }
+    return 0;
+}
+
+static int k_atoi(const char *s) {
+    int v = 0;
+    while (*s == ' ' || *s == '\t') s++;
+    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
+    return v;
+}
+
+static void dos_puts(const char *s) {
+#ifdef __m68k__
+    _dos_print(s);
+#else
+    (void)s;
+#endif
+}
+
+static void dos_put_u32(uint32_t v) {
+    char buf[12];
+    int i = 11;
+    buf[i] = '\0';
+    if (v == 0) {
+        buf[--i] = '0';
+    } else {
+        while (v > 0 && i > 0) {
+            uint32_t q = v / 10U;
+            buf[--i] = (char)('0' + (v - q * 10U));
+            v = q;
+        }
+    }
+    dos_puts(&buf[i]);
+}
+
 #ifndef FLASH
 #define FLASH
 #endif
+#define G2P_MAX_CP 256
 
 #include "zero_voice.h"
 #include "zero_phrase.h"
@@ -70,7 +138,7 @@ static int g_formant_pct = 100;
 static int g_pitch_pct   = 100;
 
 /* Line input accumulator for character device WRITE */
-static char g_line_buf[512];
+static char g_line_buf[256];
 static int  g_line_len = 0;
 
 /* ==========================================================================
@@ -345,7 +413,7 @@ static const uint8_t z_palatal[] = {
     0,0,0,0,0,6,0,7,0,0,0,12,0,14,0,0,16,18,0,20,0,22,0,0,25,0,0,28,0,30,30,7,0,0,0,0,16
 };
 
-static uint8_t z_toks[512];
+static uint8_t z_toks[384];
 static uint16_t z_tok_pos, z_tok_len;
 static const uint8_t *z_in_ptr;
 static uint8_t z_ch, z_next_vowel, z_last_vowel, z_level;
@@ -495,7 +563,7 @@ static int z_parse_text(const char *s) {
     z_in_ptr = (const uint8_t *)s;
     z_ch = 0; z_next_vowel = 0; z_last_vowel = 4; z_level = 0;
     z_tok_len = 0; z_tok_pos = 0;
-    while (z_tok_len < 510) {
+    while (z_tok_len < 382) {
         uint8_t t = z_read_text_token();
         z_toks[z_tok_len++] = t;
         if (t == Z_EOS) return 1;
@@ -717,23 +785,22 @@ static void koyorid_enqueue_line(const char *line) {
 
     /* Inline control commands */
     if (line[0] == '@') {
-        if (strncmp(line, "@male", 5) == 0) { g_formant_pct = 80; g_pitch_pct = 55; return; }
-        if (strncmp(line, "@female", 7) == 0) { g_formant_pct = 100; g_pitch_pct = 100; return; }
-        if (strncmp(line, "@stop", 5) == 0) {
+        if (k_strncmp(line, "@male", 5) == 0) { g_formant_pct = 80; g_pitch_pct = 55; return; }
+        if (k_strncmp(line, "@female", 7) == 0) { g_formant_pct = 100; g_pitch_pct = 100; return; }
+        if (k_strncmp(line, "@stop", 5) == 0) {
             g_fmq_head = g_fmq_tail;
             return;
         }
-        if (strncmp(line, "@fmt", 4) == 0) {
+        if (k_strncmp(line, "@fmt", 4) == 0) {
             const char *p = line + 4;
             while (*p == ' ' || *p == '\t') p++;
-            int v = 0;
-            while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+            int v = k_atoi(p);
             if (v >= 50 && v <= 150) g_formant_pct = v;
             return;
         }
     }
 
-    static char g2p_utf8[768];
+    static char g2p_utf8[384];
     const char *src = line;
     if (should_use_awa_g2p(line)) {
         g2p_to_koyori_utf8(line, g2p_utf8, (int)sizeof(g2p_utf8), 1);
@@ -916,23 +983,44 @@ static KoyoriDevBlock *find_resident(HumanDevHdr *nul, HumanDevHdr **prev_out) {
 #endif
 
 static void print_help(void) {
-    printf("Koyori-TTS Zero Resident FM Driver for X68000 (koyorid.x v0.1)\n");
-    printf("Usage:\n");
-    printf("  koyorid.x [-dev <name>] [-male] [-formant <pct>]  Install TSR (default: TTS)\n");
-    printf("  koyorid.x -s                                      Show resident status\n");
-    printf("  koyorid.x -r                                      Uninstall resident driver\n");
-    printf("Examples after installing:\n");
-    printf("  echo 明日は仕事納めです > TTS\n");
-    printf("  echo @male > TTS\n");
-    printf("  echo @stop > TTS\n");
+    dos_puts("Koyori-TTS Zero Resident FM Driver for X68000 (koyorid.x v0.2)\r\n");
+    dos_puts("Usage:\r\n");
+    dos_puts("  koyorid.x [-dev <name>] [-male] [-formant <pct>]  Install TSR (default: TTS)\r\n");
+    dos_puts("  koyorid.x -s                                      Show resident status\r\n");
+    dos_puts("  koyorid.x -r                                      Uninstall resident driver\r\n");
+    dos_puts("Examples after installing:\r\n");
+    dos_puts("  echo konnichiha, koyori desu > TTS\r\n");
+    dos_puts("  echo @male > TTS\r\n");
+    dos_puts("  echo @stop > TTS\r\n");
 }
 
-int main(int argc, char **argv) {
+static int parse_cmdline(const uint8_t *cmdline, char *buf, int buf_sz, char **argv, int max_argv) {
+    int argc = 0;
+    if (!cmdline) return 0;
+    int len = (int)cmdline[0];
+    if (len >= buf_sz) len = buf_sz - 1;
+    memcpy(buf, cmdline + 1, (size_t)len);
+    buf[len] = '\0';
+    char *p = buf;
+    while (*p && argc < max_argv) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        argv[argc++] = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        if (*p) *p++ = '\0';
+    }
+    return argc;
+}
+
+int koyorid_entry(uint32_t mcb_addr, const uint8_t *cmdline) {
+    char argbuf[256];
+    char *argv[16];
+    int argc = parse_cmdline(cmdline, argbuf, (int)sizeof(argbuf), argv, 16);
     int opt_remove = 0, opt_status = 0;
     const char *dev_name = "TTS";
     int i;
 
-    for (i = 1; i < argc; i++) {
+    for (i = 0; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "-help") == 0 || strcmp(argv[i], "-?") == 0) {
             print_help();
             return 0;
@@ -944,7 +1032,7 @@ int main(int argc, char **argv) {
             g_formant_pct = 80;
             g_pitch_pct = 55;
         } else if ((strcmp(argv[i], "-formant") == 0 || strcmp(argv[i], "-fmt") == 0) && i + 1 < argc) {
-            int v = atoi(argv[++i]);
+            int v = k_atoi(argv[++i]);
             if (v >= 50 && v <= 150) g_formant_pct = v;
         } else if (strcmp(argv[i], "-dev") == 0 && i + 1 < argc) {
             dev_name = argv[++i];
@@ -956,7 +1044,7 @@ int main(int argc, char **argv) {
     HumanDevHdr *nul = find_nul_device();
     if (!nul) {
         _iocs_b_super(ssp);
-        printf("Error: could not locate Human68k NUL device chain.\n");
+        dos_puts("Error: could not locate Human68k NUL device chain.\r\n");
         return 1;
     }
     HumanDevHdr *prev = NULL;
@@ -965,7 +1053,7 @@ int main(int argc, char **argv) {
     if (opt_status) {
         if (!res) {
             _iocs_b_super(ssp);
-            printf("koyorid.x is NOT resident.\n");
+            dos_puts("koyorid.x is NOT resident.\r\n");
             return 0;
         }
         char dname[9];
@@ -978,16 +1066,19 @@ int main(int argc, char **argv) {
         int fmt = *res->p_fmt_pct;
         int pit = *res->p_pitch_pct;
         _iocs_b_super(ssp);
-        printf("koyorid.x resident: device=[%s] (%lu bytes)\n", dname, (unsigned long)rbytes);
-        printf("  Voice: formant=%d%%, pitch=%d%% | Queued=%u frames | Spoken=%lu | TimerB=%lu\n",
-               fmt, pit, (unsigned)qlen, (unsigned long)utts, (unsigned long)ticks);
+        dos_puts("koyorid.x resident: device=["); dos_puts(dname);
+        dos_puts("] ("); dos_put_u32(rbytes); dos_puts(" bytes)\r\n  Voice: formant=");
+        dos_put_u32((uint32_t)fmt); dos_puts("%, pitch="); dos_put_u32((uint32_t)pit);
+        dos_puts("% | Queued="); dos_put_u32((uint32_t)qlen);
+        dos_puts(" frames | Spoken="); dos_put_u32(utts);
+        dos_puts(" | TimerB="); dos_put_u32(ticks); dos_puts("\r\n");
         return 0;
     }
 
     if (opt_remove) {
         if (!res) {
             _iocs_b_super(ssp);
-            printf("koyorid.x is not resident.\n");
+            dos_puts("koyorid.x is not resident.\r\n");
             return 1;
         }
         res->p_stop_fn();
@@ -995,13 +1086,13 @@ int main(int argc, char **argv) {
         void *psp = (void *)res->psp_addr;
         _iocs_b_super(ssp);
         _dos_mfree(psp);
-        printf("koyorid.x uninstalled and memory freed.\n");
+        dos_puts("koyorid.x uninstalled and memory freed.\r\n");
         return 0;
     }
 
     if (res) {
         _iocs_b_super(ssp);
-        printf("koyorid.x is already resident (use -r to uninstall, -s for status).\n");
+        dos_puts("koyorid.x is already resident (use -r to uninstall, -s for status).\r\n");
         return 1;
     }
 
@@ -1017,9 +1108,8 @@ int main(int argc, char **argv) {
         g_dev_blk.hdr.name[i] = c;
     }
 
-    struct dos_psp *psp = _dos_getpdb();
-    uint32_t psp_base = (uint32_t)psp;
-    uint32_t prg_len  = (uint32_t)_end - (psp_base + 0xF0UL);
+    uint32_t psp_base = mcb_addr + 0x10UL;
+    uint32_t prg_len  = (uint32_t)_end - (mcb_addr + 0x100UL);
 
     g_dev_blk.magic       = KOYORID_MAGIC;
     g_dev_blk.psp_addr    = psp_base;
@@ -1047,12 +1137,37 @@ int main(int argc, char **argv) {
     char dname[9];
     memcpy(dname, g_dev_blk.hdr.name, 8);
     dname[8] = '\0';
-    printf("koyorid.x installed: device=[%s] (%lu bytes, YM2151 Timer-B 10ms FM)\n",
-           dname, (unsigned long)prg_len);
+    dos_puts("koyorid.x installed: device=["); dos_puts(dname);
+    dos_puts("] ("); dos_put_u32(prg_len);
+    dos_puts(" bytes, YM2151 Timer-B 10ms FM)\r\n");
     _dos_keeppr((int)prg_len, 0);
+    return 0;
 #else
-    (void)opt_remove; (void)opt_status; (void)dev_name;
-    printf("koyorid.x is X68000 (Human68k) only.\n");
+    (void)mcb_addr; (void)opt_remove; (void)opt_status; (void)dev_name;
     return 0;
 #endif
 }
+
+#ifdef __m68k__
+/* Minimal zero-CRT Human68k entry point (zero x68kcrt0, zero newlib!) */
+__asm__(
+    ".text\n\t"
+    ".even\n\t"
+    ".globl _start\n"
+    "_start:\n\t"
+    "lea __bss_start, %a5\n\t"
+    "lea _end, %a6\n"
+    "1:\n\t"
+    "cmp.l %a6, %a5\n\t"
+    "bcc.s 2f\n\t"
+    "clr.l (%a5)+\n\t"
+    "bra.s 1b\n"
+    "2:\n\t"
+    "move.l %a2, -(%sp)\n\t"
+    "move.l %a0, -(%sp)\n\t"
+    "jsr koyorid_entry\n\t"
+    "addq.l #8, %sp\n\t"
+    "move.w %d0, -(%sp)\n\t"
+    ".short 0xff4c\n\t"
+);
+#endif

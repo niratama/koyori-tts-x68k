@@ -9,7 +9,9 @@
 #include <string.h>
 #include "awa_g2p_data.h"
 
+#ifndef G2P_MAX_CP
 #define G2P_MAX_CP 512
+#endif
 
 static int g2p_is_kanji(uint32_t c) { return (c >= 0x4E00u && c <= 0x9FFFu) || c == 0x3005u; }
 static int g2p_is_hira(uint32_t c)  { return c >= 0x3041u && c <= 0x3096u; }
