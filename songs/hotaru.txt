@@ -7,17 +7,17 @@ male
 t80
 v2
 
-! ã»ãŸã‚‹ã®ã²ã‹ã‚Š (Hotaru no Hikari / Male Voice Demo / Public Domain)
+! ‚Ù‚½‚é‚Ì‚Ð‚©‚è (Hotaru no Hikari / Male Voice Demo / Public Domain)
 
 mf
-> ã»ãŸã‚‹ã®ã²ã‹ã‚Š ã¾ã©ã®ã‚†ã
+> ‚Ù‚½‚é‚Ì‚Ð‚©‚è ‚Ü‚Ç‚Ì‚ä‚«
 ho:c3:4
 ta:f3:4.@f3M ru:f3:8 no:f3:4 hi:a3:4
 ka:g3:4.@c3M -:f3:8 ri:g3:4! ma:a3:4@f3M
 do:f3:4@f3M no:f3:4 yu:a3:4 -:c4:4
 ki:d4:2.@bb3M
 
-> ãµã¿ã‚ˆã‚€ã¤ãã² ã‹ã•ã­ã¤ã¤
+> ‚Ó‚Ý‚æ‚Þ‚Â‚«‚Ð ‚©‚³‚Ë‚Â‚Â
 fu:d4:4
 mi:c4:4.@f3M yo:a3:8 mu:a3:4 tsu:f3:4
 ki:g3:4.@c3M -:f3:8 hi:g3:4! ka:a3:4@f3M
@@ -25,7 +25,7 @@ sa:f3:4.@bb3M ne:d3:8 tsu:d3:4 -:c3:4@c37
 tsu:f3:2.@f3M
 
 f
-> ã„ã¤ã—ã‹ã¨ã—ã‚‚ ã™ãŽã®ã¨ã‚’
+> ‚¢‚Â‚µ‚©‚Æ‚µ‚à ‚·‚¬‚Ì‚Æ‚ð
 i:d4:4@bb3M
 tsu:c4:4.@f3M shi:a3:8 ka:a3:4 to:f3:4
 shi:g3:4.@c3M -:f3:8 mo:g3:4! su:d4:4@bb3M
@@ -33,7 +33,7 @@ gi:c4:4.@f3M -:a3:8 no:a3:4 to:c4:4
 o:d4:2.@bb3M
 
 v3
-> ã‚ã‘ã¦ãžã‘ã•ã¯ ã‚ã‹ã‚Œã‚†ã
+> ‚ ‚¯‚Ä‚¼‚¯‚³‚Í ‚í‚©‚ê‚ä‚­
 a:d4:4
 ke:c4:4.@f3M te:a3:8 zo:a3:4 ke:f3:4
 sa:g3:4.@c3M -:f3:8 wa:g3:4! wa:a3:4@f3M
