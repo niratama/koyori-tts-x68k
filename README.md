@@ -20,8 +20,8 @@
 - **YM2151 (OPM) リアルタイム歌唱モード（`-sing` / `-singfile`）**: **ADPCM 不使用・YM2151 8ch フル活用**で、Koyori Zero のフォルマントを音階・ポルタメント・ビブラート・強弱付きでリアルタイム歌唱！
   - **Ch 6 1ch 4 声同時和音＆4 音色伴奏**：`ALG 7`（4 オペレータ並列）＋倍音比 `MUL` により、たった 1 チャンネルから純正律 4 声和音（メジャー／マイナー／7th／sus4／5th）を同時発音（単音は `epiano` / `koto` / `bass` / `bell`）
   - **ADPCM オケ同時再生（`-bgm`）**：空き ADPCM チャンネルのリンクアレイチェイン DMA で最大 3 MB の生 OKI ADPCM 伴奏と完全同期（端数繰り越しタイマーでドリフトゼロ）
-  - **リアルタイム 3 色カラオケ字幕**：Human68k 標準 4 色テキストでタイトル／間奏を水色（`!` 行）、歌い進める歌詞を白→黄色へリアルタイム色ワイプ（`>` 行）
-- **極小デュアルエンジン・バイナリ**: `koyori68k.x` 単体 **194.6 KB**（Zero デフォルト ＋ YM2151 FM 発声＆歌唱 ＋ 男性声/フォルマント変換 ＋ Pico 切替 ＋ `awa-g2p` 1,200 漢字辞書内蔵、単体動作可能）
+  - **リアルタイム 3 色カラオケ字幕＆GVRAM 動画同時再生（`-video` / `KVID`）**：Human68k 標準 4 色テキストでタイトル／間奏を水色（`!` 行）、歌い進める歌詞を白→黄色へリアルタイム色ワイプ（`>` 行）。`-video <file.kvd>` 指定時は 16 色 / 256 色 GVRAM 動画（68k ASM 差分 RLE、256×256 全幅自動切替）を同時再生し、TVRAM プレーン 2 で「文字の後ろだけ黒バック」のカラオケ MV 字幕をハードウェア合成（`tools/encode_kvid.py` 同梱）
+- **極小デュアルエンジン・バイナリ**: `koyori68k.x` 単体 **200.6 KB**（Zero デフォルト ＋ YM2151 FM 発声＆歌唱 ＋ 男性声/フォルマント変換 ＋ KVID 動画再生 ＋ Pico 切替 ＋ `awa-g2p` 1,200 漢字辞書内蔵、単体動作可能）
 - **オンディスク外部拡張辞書（RAM 消費 3 KB 固定）**: SudachiDict（Apache-2.0）由来の MC68000 ビッグエンディアン辞書を **3 KB 静的キャッシュ＋オンディスク二分探索（`fseek`/`fread`）** で検索。用途に応じて 4 サイズから選択可能（`tools/build_dic.py` で生成可能）：
   - `DIC.DAT`（121 KB / 6,928 語＋3,691 単漢字）：省容量 FDD 向け（標準同梱）
   - `DIC_FULL.DAT`（324 KB / 21,877 語＋3,691 単漢字）：バランス版（標準同梱）
@@ -39,7 +39,7 @@
 
 ## X68000 (Human68k) での使い方
 
-ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.12.0.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT` ＋ サンプル曲 `songs/`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases)（`DIC_LARGE.DAT`・`DIC_MEGA.DAT` 含む）から入手できます。
+ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.13.0.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT` ＋ サンプル曲 `songs/`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases)（`DIC_LARGE.DAT`・`DIC_MEGA.DAT` 含む）から入手できます。
 
 ```text
 C>koyori68k.x -help
@@ -67,6 +67,8 @@ C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 | `-formant <pct>` | フォルマント周波数倍率（`-fmt` も可、`50`〜`150`、既定 `100`。`80`＝男性、`120`＝高め/子ども声） |
 | `-bgm <path>` | `-sing` / `-singfile` 中に生 OKI ADPCM 伴奏ファイルを DMA 同時再生（デフォルト 15.625 kHz、`-7k` で 7.8125 kHz、Ch 6 は自動ミュート） |
 | `-nobgm` | スコアファイル内の `bgm` / `delay` 指定を無視し、YM2151 単体（Ch 6 伴奏）で即再生 |
+| `-video <path>` | KVID 16 色 / 256 色 GVRAM 動画を再生（`-vid` も可。`-sing` / `-singfile` と併用で同期再生＋黒バック付きカラオケ MV 表示、単独指定で動画単体ベンチマーク再生） |
+| `-novideo` | スコアファイル内の `video` 指定を無効化（`-novid` も可） |
 | `-delay <cs>` | `-bgm` 同期用の開始ウェイト（10 ms 単位、`-wait` も可。スコア内 `delay` を上書き） |
 | `-ch6` / `-noch6` | YM2151 Ch 6 伴奏の強制 ON / OFF（`-accomp` / `-noaccomp` も可） |
 | `-transpose <n>` | 歌唱と Ch 6 伴奏を一括で半音 `n` 移調（`-tr` も可、例：`-tr -2`, `-tr +3`） |
@@ -113,6 +115,7 @@ C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 | `! ...` | **情報表示行**（水色で即時表示・ワイプなし。曲名・クレジット・`! (イントロ)`・`! (間奏)` 等） |
 | `t<BPM>` | テンポ指定（`t40`〜`t240`、例：`t120`） |
 | `bgm <path>` | 同時再生する生 OKI ADPCM 伴奏ファイル（`-nobgm` で無効化可能） |
+| `video <path>` | 同時再生する KVID 動画ファイル（`tools/encode_kvid.py` で生成、`-novideo` で無効化可能） |
 | `delay <cs>` | `bgm` 再生開始から歌い出しまでの待機時間（10 ms 単位、例：`delay 232`＝2.32 秒） |
 | `w<cs>` | 曲中での精密待機（10 ms 単位、例：`w50`＝0.50 秒） |
 | `epiano` / `koto` / `bass` / `bell` | Ch 6 単音伴奏の音色切替 |
@@ -170,7 +173,7 @@ C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 
 ## 技術解説
 
-内部設計（Koyori Pico/Zero・ADPCM エンコード、RAM 3 KB の Shift-JIS オンディスク辞書、YM2151 リアルタイム FM 音声合成・歌唱、MCP による聴感チューニング環境）の詳細は [docs/index.md](docs/index.md) を参照してください。
+内部設計（Koyori Pico/Zero・ADPCM エンコード、RAM 3 KB の Shift-JIS オンディスク辞書、YM2151 リアルタイム FM 音声合成・歌唱、MCP による聴感チューニング環境、GVRAM 動画エンジン KVID）の詳細は [docs/index.md](docs/index.md) を参照してください。
 
 ---
 

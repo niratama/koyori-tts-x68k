@@ -1496,6 +1496,7 @@ done:
 }
 
 #include "koyori_zero.h"
+#include "zero_kvid.h"
 #include "zero_sing.h"
 
 /* Default SJIS phrases: "こんにちわ、こより ぜ^ろです。" / "こんにちわ、こより ぴ^こです。" */
@@ -1511,7 +1512,7 @@ static const uint8_t DEFAULT_PICO_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Zero/Pico for X68000 v1.12.0 (Zero 0-NN / YM2151 FM+Sing / Pico 996B NN + DIC.DAT + DMA)\n");
+    printf("Koyori-TTS Zero/Pico for X68000 v1.13.0 (Zero 0-NN / YM2151 FM+Sing / Pico 996B NN + DIC.DAT + DMA)\n");
     printf("Usage: koyori68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -zero     Use Koyori-TTS Zero engine (default, 0-NN, real-time on 10MHz -7k!)\n");
@@ -1520,6 +1521,8 @@ static void print_help(void) {
     printf("  -singfile <path>               Sing from a score text file (-sf alias, up to 16KB)\n");
     printf("  -bgm <path>                    Play raw OKI ADPCM backing track during -sing!\n");
     printf("  -nobgm                         Disable score-file 'bgm' & 'delay' (use Ch 6 FM)\n");
+    printf("  -video <path>                  Play KVID 16/256-col GVRAM video (-vid alias)\n");
+    printf("  -novideo                       Disable score-file 'video' directive (-novid)\n");
     printf("  -delay <cs>                    Initial wait in 10ms ticks for -bgm sync (-wait)\n");
     printf("  -ch6 / -noch6                  Force YM2151 Ch 6 accompaniment ON / OFF\n");
     printf("  -male                          Male voice preset for -fm / -sing (formant 80%%)\n");
@@ -1600,6 +1603,11 @@ int main(int argc, char **argv) {
             int val = 0;
             while (*fs >= '0' && *fs <= '9') { val = val * 10 + (*fs - '0'); fs++; }
             if (val >= 50 && val <= 150) z_fm_formant_pct = val;
+        } else if ((strcmp(argv[i], "-video") == 0 || strcmp(argv[i], "-vid") == 0) && i + 1 < argc) {
+            z_kvid_path = argv[++i];
+            z_kvid_disabled = 0;
+        } else if (strcmp(argv[i], "-novideo") == 0 || strcmp(argv[i], "-novid") == 0) {
+            z_kvid_disabled = 1;
         } else if ((strcmp(argv[i], "-transpose") == 0 || strcmp(argv[i], "-tr") == 0) && i + 1 < argc) {
             const char *ts = argv[++i];
             int sgn = 1, val = 0;
@@ -1649,24 +1657,40 @@ int main(int argc, char **argv) {
         if (!g2p_explicit) g2p_mode = -1; /* preserve built-in '^' accent demo */
     }
 
+    if (!sing_mode && z_kvid_path && !z_kvid_disabled) {
+        return kvid_play_standalone(z_kvid_path);
+    }
+
     if (sing_mode) {
         z_sing_bgm_adpcm_mode = adpcm_mode;
-        printf("Koyori-TTS Zero for X68000 v1.12.0 (YM2151 OPM Real-Time Singing%s)\n",
-               z_sing_bgm_path ? " + ADPCM BGM" : "");
+        if (z_kvid_path && !z_kvid_disabled) kvid_open(z_kvid_path);
+        if (!g_kvid.active) {
+            printf("Koyori-TTS Zero for X68000 v1.13.0 (YM2151 OPM Real-Time Singing%s)\n",
+                   z_sing_bgm_path ? " + ADPCM BGM" : "");
+        }
 #ifdef __m68k__
         struct iocs_time t0 = _iocs_ontime();
         int notes = sing_file ? synthesize_koyori_sing_file_x68k(sing_file)
                               : synthesize_koyori_sing_x68k(sing_arg);
         struct iocs_time t1 = _iocs_ontime();
+        if (g_kvid.active) kvid_close();
         if (notes < 0) return 1;
         int elapsed_cs = t1.sec - t0.sec;
         if (elapsed_cs < 0) elapsed_cs += 8640000;
         printf("Sang %d notes (%d.%02ds real-time via YM2151 OPM, 0 ADPCM)\n",
                notes, elapsed_cs / 100, elapsed_cs % 100);
+        if (g_kvid.frames_drawn > 0) {
+            printf("KVID: %lu frames (Read %lu.%02lus, Decode+GVRAM %lu.%02lus, %lu ms/f)\n",
+                   (unsigned long)g_kvid.frames_drawn,
+                   (unsigned long)(g_kvid.read_cs_total / 100), (unsigned long)(g_kvid.read_cs_total % 100),
+                   (unsigned long)(g_kvid.decode_cs_total / 100), (unsigned long)(g_kvid.decode_cs_total % 100),
+                   (unsigned long)((g_kvid.decode_cs_total * 10) / g_kvid.frames_drawn));
+        }
         printf("Finished.\n");
 #else
         if (sing_file) synthesize_koyori_sing_file_x68k(sing_file);
         else           synthesize_koyori_sing_x68k(sing_arg);
+        if (g_kvid.active) kvid_close();
 #endif
         return 0;
     }
@@ -1674,10 +1698,10 @@ int main(int argc, char **argv) {
     int use_g2p = (g2p_mode > 0) || (g2p_mode == 0 && should_use_awa_g2p(text));
     if (use_g2p) dic_load(dic_path);
     if (z_fm_mode) {
-        printf("Koyori-TTS Zero for X68000 v1.12.0 (YM2151 OPM FM%s)\n",
+        printf("Koyori-TTS Zero for X68000 v1.13.0 (YM2151 OPM FM%s)\n",
                use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "");
     } else {
-        printf("Koyori-TTS %s for X68000 v1.12.0 (%d Hz ADPCM%s%s%s)\n",
+        printf("Koyori-TTS %s for X68000 v1.13.0 (%d Hz ADPCM%s%s%s)\n",
                zero_mode ? "Zero" : "Pico",
                sr, use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "",
                (!zero_mode && half_mode) ? ", 32ms-half" : "",
