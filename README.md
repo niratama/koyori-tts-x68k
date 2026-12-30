@@ -17,8 +17,11 @@
   - Ch 0–1（`ALG 4`）：偶数/奇数倍音クロスフェードによるクリックレス F1 / F2 ＋ プロトタイプ別動的帯域幅（Q 制御）
   - Ch 2（`ALG 4`）：動的帯域幅付き F3、Ch 3（`ALG 7`）：F0 基音補強、Ch 4（`ALG 4`, +1oct / `MUL=0`）：最大 30×F0（約 3.5〜5.6 kHz）の F4
   - Ch 5（`ALG 4, FB=7`）：有声摩擦音（ザ行・ジャ行）専用ピッチ同期バズ、Ch 7（`ALG 7`）：YM2151 ハードウェアノイズ（反比例ノイズクロックマッピング＋2 ms × 5 サブステップ破裂音ピークホールド）
-- **YM2151 (OPM) リアルタイム歌唱モード（`-sing` / `-singfile`）**: **ADPCM 不使用・YM2151 8ch フル活用**で、Koyori Zero のフォルマントを音階・ポルタメント・5.5 Hz ビブラート付きでリアルタイム歌唱！空いている **Ch 6** を使って箏（こと）／エレピ風 FM 伴奏も同時演奏します（パブリックドメイン曲 `sakura` / `chocho` 内蔵＋テキストスコアサンプル `songs/sakura.txt`, `songs/chocho.txt` 同梱）。
-- **極小デュアルエンジン・バイナリ**: `koyori68k.x` 単体 **184.6 KB**（Zero デフォルト ＋ YM2151 FM 発声＆歌唱 ＋ Pico 切替 ＋ `awa-g2p` 1,200 漢字辞書内蔵、単体動作可能）
+- **YM2151 (OPM) リアルタイム歌唱モード（`-sing` / `-singfile`）**: **ADPCM 不使用・YM2151 8ch フル活用**で、Koyori Zero のフォルマントを音階・ポルタメント・ビブラート・強弱付きでリアルタイム歌唱！
+  - **Ch 6 1ch 4 声同時和音＆4 音色伴奏**：`ALG 7`（4 オペレータ並列）＋倍音比 `MUL` により、たった 1 チャンネルから純正律 4 声和音（メジャー／マイナー／7th／sus4／5th）を同時発音（単音は `epiano` / `koto` / `bass` / `bell`）
+  - **ADPCM オケ同時再生（`-bgm`）**：空き ADPCM チャンネルのリンクアレイチェイン DMA で最大 3 MB の生 OKI ADPCM 伴奏と完全同期（端数繰り越しタイマーでドリフトゼロ）
+  - **リアルタイム 3 色カラオケ字幕**：Human68k 標準 4 色テキストでタイトル／間奏を水色（`!` 行）、歌い進める歌詞を白→黄色へリアルタイム色ワイプ（`>` 行）
+- **極小デュアルエンジン・バイナリ**: `koyori68k.x` 単体 **194.6 KB**（Zero デフォルト ＋ YM2151 FM 発声＆歌唱 ＋ 男性声/フォルマント変換 ＋ Pico 切替 ＋ `awa-g2p` 1,200 漢字辞書内蔵、単体動作可能）
 - **オンディスク外部拡張辞書（RAM 消費 3 KB 固定）**: SudachiDict（Apache-2.0）由来の MC68000 ビッグエンディアン辞書を **3 KB 静的キャッシュ＋オンディスク二分探索（`fseek`/`fread`）** で検索。用途に応じて 4 サイズから選択可能（`tools/build_dic.py` で生成可能）：
   - `DIC.DAT`（121 KB / 6,928 語＋3,691 単漢字）：省容量 FDD 向け（標準同梱）
   - `DIC_FULL.DAT`（324 KB / 21,877 語＋3,691 単漢字）：バランス版（標準同梱）
@@ -36,14 +39,16 @@
 
 ## X68000 (Human68k) での使い方
 
-ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.11.0.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT` ＋ サンプル曲 `songs/`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases)（`DIC_LARGE.DAT`・`DIC_MEGA.DAT` 含む）から入手できます。
+ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.12.0.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT` ＋ サンプル曲 `songs/`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases)（`DIC_LARGE.DAT`・`DIC_MEGA.DAT` 含む）から入手できます。
 
 ```text
 C>koyori68k.x -help
 C>koyori68k.x -sing sakura
 C>koyori68k.x -sing chocho
 C>koyori68k.x -singfile songs\sakura.txt
+C>koyori68k.x -singfile songs\hotaru.txt
 C>koyori68k.x -fm 明日は仕事納めです。
+C>koyori68k.x -fm -male 明日は仕事納めです。
 C>koyori68k.x -fm -dicfile DIC_MEGA.DAT -v 午前十時、彼女は新宿のジャズ喫茶にいた。
 C>koyori68k.x -7k -stream 明日は仕事納めです。
 C>koyori68k.x -stream X68000は16MHzです。
@@ -57,7 +62,14 @@ C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 | `-zero` | **Koyori-TTS Zero エンジン**を使用（**デフォルト**、`-z` も可、0-NN 決定木・10 MHz `-7k` / 16 MHz `-15k` でリアルタイム！） |
 | `-fm` | **YM2151 (OPM) 純 FM 音源リアルタイム音声合成モード**（`-opm` も可、ADPCM 不使用・7ch 駆動・10 MHz で CPU 負荷 5% 未満！） |
 | `-sing [arg]` | **YM2151 リアルタイム歌唱モード**（`sakura` / `chocho` 内蔵デモ、または `"t100 sa:a4:4 ku:a4:4 ra:b4:2"` 形式のスコア直接指定。Ch 6 で FM 伴奏同時演奏！） |
-| `-singfile <path>` | スコアテキストファイルからリアルタイム歌唱（`-sf` も可、`songs/sakura.txt`, `songs/chocho.txt` 同梱） |
+| `-singfile <path>` | スコアテキストファイルからリアルタイム歌唱（`-sf` も可、最大 16 KB、`songs/sakura.txt`, `songs/chocho.txt`, `songs/hotaru.txt` 同梱） |
+| `-male` | 男性声プリセット（フォルマント 80%＋胸声 F0 ブースト、`-fm` 読み上げ時はピッチ 55%） |
+| `-formant <pct>` | フォルマント周波数倍率（`-fmt` も可、`50`〜`150`、既定 `100`。`80`＝男性、`120`＝高め/子ども声） |
+| `-bgm <path>` | `-sing` / `-singfile` 中に生 OKI ADPCM 伴奏ファイルを DMA 同時再生（デフォルト 15.625 kHz、`-7k` で 7.8125 kHz、Ch 6 は自動ミュート） |
+| `-nobgm` | スコアファイル内の `bgm` / `delay` 指定を無視し、YM2151 単体（Ch 6 伴奏）で即再生 |
+| `-delay <cs>` | `-bgm` 同期用の開始ウェイト（10 ms 単位、`-wait` も可。スコア内 `delay` を上書き） |
+| `-ch6` / `-noch6` | YM2151 Ch 6 伴奏の強制 ON / OFF（`-accomp` / `-noaccomp` も可） |
+| `-transpose <n>` | 歌唱と Ch 6 伴奏を一括で半音 `n` 移調（`-tr` も可、例：`-tr -2`, `-tr +3`） |
 | `-pico` | **Koyori-TTS Pico エンジン**（996 B NN、16 ms フル）を使用（`-full` も可） |
 | `-half` | **Pico 32 ms ハーフレート**モードへ自動切替（`-fast` も可、XVI 16 MHz でリアルタイム対応） |
 | `-stream` | リンクアレイチェイン DMA（`_iocs_adpcmlot`）によるリアルタイム・ストリーミング再生（`-rt` も可、最大 1024 チャンク / 約 33.5 秒） |
@@ -70,6 +82,45 @@ C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 | `-silent` | ADPCM 再生をスキップ（`-silence`, `-noplay` も可。`-o` と併用でファイル保存のみ実行） |
 | `-v` | G2P 変換後の読み（かな＋`^` アクセント）を合成前に Shift-JIS 表示（`-verbose`, `-show-g2p` も可） |
 | `-help` | ヘルプ表示（`-h`, `--help`, `-?` も可） |
+
+---
+
+## 歌唱スコアファイル（`-singfile`）文法リファレンス
+
+テキストファイル（最大 16 KB、Shift-JIS / UTF-8 / ASCII 対応）に空白または改行区切りで音符やコマンドを記述します。
+
+### 基本構文
+- **音符**：`<音節>:<音名><オクターブ>:<音長>[!][@<伴奏>]`
+  - **音節**：ローマ字（`sa`, `ku`, `ra`, `cho`, `nn`=`ん` 等）または Shift-JIS / UTF-8 ひらがな。`-` を指定すると直前の母音を途切れさせず音程だけ変える **スラー／タイ** になります。
+  - **音名**：`c` `d` `e` `f` `g` `a` `b` ＋ 臨時記号 `#`/`+`（シャープ）・`b`/`-`（フラット）＋ オクターブ `2`〜`6`（例：`a4`, `f#4`, `bb4`, `eb5`）
+  - **音長**：`1`（全音符）, `2`（2分）, `4`（4分）, `8`（8分）, `16`（16分）、末尾 `.` で付点（例：`4.`, `8.`, `2.`）
+  - **促音・スタッカート（`!`）**：音長直後に `!` を付けると末尾 20 ms を切って歯切れを強調（例：`ze:g4:8!`）
+- **休符**：`r:<音長>[@<伴奏>]`（例：`r:4`, `r:8`, `r:2@bb3M` — 休符中も Ch 6 伴奏コードを鳴らせます）
+- **Ch 6 伴奏（`@<音名>[コード種]`）**：
+  - 単音：`@a3`, `@d3`（選択中の単音音色で発音）
+  - **1ch 4 声同時和音（YM2151 `ALG 7` 並列純正律）**：音名の後ろに 1 文字付けるだけで 1 チャンネルから 4 音を同時発音
+    - `M`：メジャー三和音（例：`@bb3M`、`2:4:5:6`）
+    - `m`：マイナー三和音（例：`@d3m`、`5:10:12:15`）
+    - `7`：ドミナント 7th（例：`@g37`、`4:5:6:7`）
+    - `s`：sus4（例：`@f3s`、`3:6:8:9`）
+    - `5`：パワーコード 5th（例：`@a35`、`1:2:3:4`）
+
+### コマンド・ディレクティブ
+| 記法 | 説明 |
+|---|---|
+| `# ...` / `; ...` | 行コメント（無視されます） |
+| `> ...` | **リアルタイム・カラオケ字幕行**（Human68k 画面で白→黄色へ歌に合わせて色ワイプ） |
+| `! ...` | **情報表示行**（水色で即時表示・ワイプなし。曲名・クレジット・`! (イントロ)`・`! (間奏)` 等） |
+| `t<BPM>` | テンポ指定（`t40`〜`t240`、例：`t120`） |
+| `bgm <path>` | 同時再生する生 OKI ADPCM 伴奏ファイル（`-nobgm` で無効化可能） |
+| `delay <cs>` | `bgm` 再生開始から歌い出しまでの待機時間（10 ms 単位、例：`delay 232`＝2.32 秒） |
+| `w<cs>` | 曲中での精密待機（10 ms 単位、例：`w50`＝0.50 秒） |
+| `epiano` / `koto` / `bass` / `bell` | Ch 6 単音伴奏の音色切替 |
+| `p` / `mp` / `mf` / `f` / `ff` | 歌声のダイナミクス（強弱） |
+| `v0` / `v1` / `v2` / `v3` | ビブラート深さ（`v0`=OFF、`v2`=標準、`v3`=深め） |
+| `tr+N` / `tr-N` | スコア内での半音移調（例：`tr+2`, `tr-1`, `tr0`） |
+| `male` / `female` | 声質切替（`male`＝フォルマント 80%＋胸声ブースト、`female`＝標準 100%） |
+| `formant <pct>` | スコア内でのフォルマント倍率指定（`50`〜`150`、例：`formant 80`, `formant 120`） |
 
 ---
 
@@ -114,6 +165,12 @@ C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 | `v1.3.0` | ハードウェア・リンクアレイチェイン DMA ストリーミング（`-stream`） | 5.29s (2.16×) | **2.09s (0.85×)** |
 | `v1.4.0` | `WW` 6並列 ASM・12-bit 直接 ADPCM・`-half` 追加 | 4.98s (2.04×) | **1.97s (0.80×)** |
 | `v1.5.0` | `overlapAdd` ASM・`LCOS256`・7k ADPCM ASM（`-half` 併用） | **2.73s (1.11×)** | **1.08s (0.44×)** |
+
+---
+
+## 技術解説
+
+内部設計（Koyori Pico/Zero・ADPCM エンコード、RAM 3 KB の Shift-JIS オンディスク辞書、YM2151 リアルタイム FM 音声合成・歌唱、MCP による聴感チューニング環境）の詳細は [docs/index.md](docs/index.md) を参照してください。
 
 ---
 

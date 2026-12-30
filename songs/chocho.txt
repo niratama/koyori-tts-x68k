@@ -1,25 +1,27 @@
 # Chocho (Folk melody, lyrics by Akishige Nomura d.1895 - Public Domain)
-# Usage: koyori68k.x -singfile chocho.txt
-# Format: <syllable>:<note><oct>:<len>[@<ch6_accomp_note>]
-#   syllable: Romaji or SJIS/UTF-8 hiragana ('-' = slur previous vowel, 'r' = rest)
-#   len: 1=whole, 2=half, 4=quarter, 8=eighth, '.'=dotted
-#   voice: koto | epiano, tempo: t<bpm>
+# Usage: koyori68k.x -singfile songs\chocho.txt
 
 epiano
 t108
+v2
 
-# ちょうちょう ちょうちょう
+! ちょうちょう (Chocho / Public Domain)
+mf
+> ちょうちょう ちょうちょう
 cho:a4:4@d3 o:f#4:4 cho:f#4:2@a3
 cho:g4:4@a2 o:e4:4 cho:e4:2@a3
 
-# なのはに とまれ
+f
+> なのはに とまれ
 na:d4:4@d3 no:e4:4 ha:f#4:4@a3 ni:g4:4
 to:a4:4@d3 ma:a4:4 re:a4:2@a3
 
-# なのはに あいたら
+mf
+> なのはに あいたら
 na:a4:4@d3 no:f#4:4 ha:f#4:4@a3 ni:f#4:4
 a:g4:4@a2 i:e4:4 ta:e4:4@a3 ra:e4:4
 
-# さくらに とまれ
+f
+> さくらに とまれ
 sa:d4:4@d3 ku:f#4:4 ra:a4:4@a3 ni:a4:4
 to:f#4:4@d3 ma:f#4:4 re:f#4:2@d3

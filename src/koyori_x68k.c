@@ -1511,13 +1511,20 @@ static const uint8_t DEFAULT_PICO_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Zero/Pico for X68000 v1.11.0 (Zero 0-NN / YM2151 FM+Sing / Pico 996B NN + DIC.DAT + DMA)\n");
+    printf("Koyori-TTS Zero/Pico for X68000 v1.12.0 (Zero 0-NN / YM2151 FM+Sing / Pico 996B NN + DIC.DAT + DMA)\n");
     printf("Usage: koyori68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -zero     Use Koyori-TTS Zero engine (default, 0-NN, real-time on 10MHz -7k!)\n");
     printf("  -fm       Pure YM2151 (OPM) FM voice mode (-opm alias, zero ADPCM!)\n");
     printf("  -sing [sakura|chocho|<score>]  Real-time YM2151 FM singing (+Ch6 accomp!)\n");
-    printf("  -singfile <path>               Sing from a score text file (-sf alias)\n");
+    printf("  -singfile <path>               Sing from a score text file (-sf alias, up to 16KB)\n");
+    printf("  -bgm <path>                    Play raw OKI ADPCM backing track during -sing!\n");
+    printf("  -nobgm                         Disable score-file 'bgm' & 'delay' (use Ch 6 FM)\n");
+    printf("  -delay <cs>                    Initial wait in 10ms ticks for -bgm sync (-wait)\n");
+    printf("  -ch6 / -noch6                  Force YM2151 Ch 6 accompaniment ON / OFF\n");
+    printf("  -male                          Male voice preset for -fm / -sing (formant 80%%)\n");
+    printf("  -formant <pct>                 Formant scale 50..150 for -fm/-sing (-fmt alias)\n");
+    printf("  -transpose <n>                 Transpose singing by n semitones (-tr alias)\n");
     printf("  -pico     Use Koyori-TTS Pico engine (996B NN, full 16ms; -full alias)\n");
     printf("  -half     Use Koyori-TTS Pico in 32ms half-rate mode (real-time on XVI 16MHz)\n");
     printf("  -stream   Real-time streaming playback via Linked-Chain ADPCM DMA\n");
@@ -1571,6 +1578,35 @@ int main(int argc, char **argv) {
         } else if ((strcmp(argv[i], "-singfile") == 0 || strcmp(argv[i], "-sf") == 0) && i + 1 < argc) {
             sing_mode = 1;
             sing_file = argv[++i];
+        } else if (strcmp(argv[i], "-bgm") == 0 && i + 1 < argc) {
+            z_sing_bgm_path = argv[++i];
+            z_sing_bgm_disabled = 0;
+        } else if (strcmp(argv[i], "-nobgm") == 0) {
+            z_sing_bgm_disabled = 1;
+        } else if ((strcmp(argv[i], "-delay") == 0 || strcmp(argv[i], "-wait") == 0) && i + 1 < argc) {
+            const char *ds = argv[++i];
+            int val = 0;
+            while (*ds >= '0' && *ds <= '9') { val = val * 10 + (*ds - '0'); ds++; }
+            z_sing_cli_delay_cs = val;
+        } else if (strcmp(argv[i], "-ch6") == 0 || strcmp(argv[i], "-accomp") == 0) {
+            z_sing_ch6_mode = 1;
+        } else if (strcmp(argv[i], "-noch6") == 0 || strcmp(argv[i], "-noaccomp") == 0) {
+            z_sing_ch6_mode = -1;
+        } else if (strcmp(argv[i], "-male") == 0) {
+            z_fm_formant_pct = 80;
+            z_fm_pitch_pct = 55;
+        } else if ((strcmp(argv[i], "-formant") == 0 || strcmp(argv[i], "-fmt") == 0) && i + 1 < argc) {
+            const char *fs = argv[++i];
+            int val = 0;
+            while (*fs >= '0' && *fs <= '9') { val = val * 10 + (*fs - '0'); fs++; }
+            if (val >= 50 && val <= 150) z_fm_formant_pct = val;
+        } else if ((strcmp(argv[i], "-transpose") == 0 || strcmp(argv[i], "-tr") == 0) && i + 1 < argc) {
+            const char *ts = argv[++i];
+            int sgn = 1, val = 0;
+            if (*ts == '-') { sgn = -1; ts++; }
+            else if (*ts == '+') { ts++; }
+            while (*ts >= '0' && *ts <= '9') { val = val * 10 + (*ts - '0'); ts++; }
+            z_sing_cli_transpose = sgn * val;
         } else if (strcmp(argv[i], "-pico") == 0 || strcmp(argv[i], "-full") == 0) {
             zero_mode = 0;
             half_mode = 0;
@@ -1614,7 +1650,9 @@ int main(int argc, char **argv) {
     }
 
     if (sing_mode) {
-        printf("Koyori-TTS Zero for X68000 v1.11.0 (YM2151 OPM Real-Time Singing)\n");
+        z_sing_bgm_adpcm_mode = adpcm_mode;
+        printf("Koyori-TTS Zero for X68000 v1.12.0 (YM2151 OPM Real-Time Singing%s)\n",
+               z_sing_bgm_path ? " + ADPCM BGM" : "");
 #ifdef __m68k__
         struct iocs_time t0 = _iocs_ontime();
         int notes = sing_file ? synthesize_koyori_sing_file_x68k(sing_file)
@@ -1636,10 +1674,10 @@ int main(int argc, char **argv) {
     int use_g2p = (g2p_mode > 0) || (g2p_mode == 0 && should_use_awa_g2p(text));
     if (use_g2p) dic_load(dic_path);
     if (z_fm_mode) {
-        printf("Koyori-TTS Zero for X68000 v1.11.0 (YM2151 OPM FM%s)\n",
+        printf("Koyori-TTS Zero for X68000 v1.12.0 (YM2151 OPM FM%s)\n",
                use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "");
     } else {
-        printf("Koyori-TTS %s for X68000 v1.11.0 (%d Hz ADPCM%s%s%s)\n",
+        printf("Koyori-TTS %s for X68000 v1.12.0 (%d Hz ADPCM%s%s%s)\n",
                zero_mode ? "Zero" : "Pico",
                sr, use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "",
                (!zero_mode && half_mode) ? ", 32ms-half" : "",

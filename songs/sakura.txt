@@ -1,36 +1,44 @@
 # Sakura Sakura (Japanese Traditional Folk Song, Edo period - Public Domain)
-# Usage: koyori68k.x -singfile sakura.txt
-# Format: <syllable>:<note><oct>:<len>[@<ch6_accomp_note>]
-#   syllable: Romaji or SJIS/UTF-8 hiragana ('-' = slur previous vowel, 'r' = rest)
-#   len: 1=whole, 2=half, 4=quarter, 8=eighth, '.'=dotted
-#   voice: koto | epiano, tempo: t<bpm>
+# Usage: koyori68k.x -singfile songs\sakura.txt
+# Format: <syllable>:<note><oct>:<len>[!][@<ch6_accomp_note>]
+#   > ...   : real-time karaoke lyric display
+#   !       : staccato / sokuon cut (20-30 ms crisp gap)
+#   p/mp/mf/f/ff : dynamics, v0..v3 : vibrato, tr+N/tr-N : transpose
+#   koto | epiano : Ch 6 accompaniment voice, t<bpm> : tempo
 
 koto
 t104
+v2
 
-# さくら さくら
+! さくらさくら (Sakura Sakura / Public Domain)
+mf
+> さくら さくら
 sa:a4:4@a3 ku:a4:4 ra:b4:2@e3
 sa:a4:4@a3 ku:a4:4 ra:b4:2@e3
 
-# やよいの そらは
+f
+> やよいの そらは
 ya:a4:4@a3 yo:b4:4 i:c5:4@f3 no:b4:4
 so:a4:4@e3 ra:b4:8 -:a4:8 wa:f4:2@f3
 
-# みわたす かぎり
+> みわたす かぎり
 mi:e4:4@e3 wa:c4:4 ta:e4:4@a3 su:f4:4
 ka:e4:4@e3 gi:e4:8 -:c4:8 ri:b3:2@b2
 
-# かすみか くもか
+mf
+> かすみか くもか
 ka:a4:4@a3 su:b4:4 mi:c5:4@f3 ka:b4:4
 ku:a4:4@e3 mo:b4:8 -:a4:8 ka:f4:2@f3
 
-# においぞ いずる
+> においぞ いずる
 ni:e4:4@e3 o:c4:4 i:e4:4@a3 zo:f4:4
 i:e4:4@e3 zu:e4:8 -:c4:8 ru:b3:2@b2
 
-# いざや いざや
+f
+> いざや いざや
 i:a4:4@a3 za:a4:4 ya:b4:2@e3
 i:a4:4@a3 za:a4:4 ya:b4:2@e3
 
-# みにゆかん
+v3
+> みにゆかん
 mi:e4:4@e3 ni:f4:4 yu:b4:8@f3 -:a4:8 ka:f4:4 nn:e4:2.@e3
