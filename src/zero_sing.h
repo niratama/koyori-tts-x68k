@@ -201,6 +201,8 @@ static void z_sing_accomp_stop(void) {
     z_opm_write_force(0x60 + 0x18 + 6, 127);
 }
 
+static void z_kar_tick_10ms(void);
+
 /* Render one 10 ms singing frame on YM2151 Ch 0-5 & Ch 7 (allow_noise: 1=consonant, 0=clean vowel) */
 static void z_sing_tick_10ms(const uint8_t *a, const uint8_t *b, uint8_t mix,
                              int pitch_q6, int env_q8, int allow_noise) {
@@ -228,6 +230,8 @@ static void z_sing_tick_10ms(const uint8_t *a, const uint8_t *b, uint8_t mix,
         z_opm_write(0x60 + 0x18 + 4, 127);
         z_opm_write(0x60 + 0x10 + 5, 127);
         z_opm_write(0x60 + 0x18 + 7, 127);
+        kvid_poll_sync((uint32_t)z_fm_frames);
+        z_kar_tick_10ms();
         return;
     }
 
@@ -321,6 +325,8 @@ static void z_sing_tick_10ms(const uint8_t *a, const uint8_t *b, uint8_t mix,
     } else {
         z_opm_write(0x60 + 0x18 + 7, 127);
     }
+    kvid_poll_sync((uint32_t)z_fm_frames);
+    z_kar_tick_10ms();
 }
 
 /* Parse MIDI note name like "c4", "f#4", "bb3", "a4" -> MIDI number (C4=60), or -1 */
@@ -447,7 +453,9 @@ static int z_sing_bgm_start(const char *path, int adpcm_mode) {
         off += clen;
         nc++;
     }
-    printf("BGM ADPCM: %s (%lu bytes, %d DMA chunks)\n", path, (unsigned long)got, nc);
+    if (!g_kvid.active) {
+        printf("BGM ADPCM: %s (%lu bytes, %d DMA chunks)\n", path, (unsigned long)got, nc);
+    }
     _iocs_adpcmmod(0);
     _iocs_adpcmlot(&z_bgm_chain[0], adpcm_mode);
     return 1;
@@ -470,12 +478,44 @@ static int     z_kar_total_notes = 0;
 static int     z_kar_sung_notes = 0;
 static int     z_kar_active = 0;
 
+static int     z_kar_info_count = 0;
+static int     z_kar_title_hide_at = 0;
+
+static int z_kar_calc_pad(int byte_len) {
+    int cols = g_kvid.is_256_mode ? 32 : 64;
+    int pad = (cols - byte_len) / 2;
+    return (pad > 0) ? pad : 0;
+}
+
+static void z_kar_print_pad(int byte_len) {
+    int pad = z_kar_calc_pad(byte_len);
+    while (pad-- > 0) putchar(' ');
+}
+
+static void z_kar_clear_title_now(void) {
+    if (!g_kvid.active || z_kar_title_hide_at <= 0) return;
+    int r_title = g_kvid.is_256_mode ? 6 : 10;
+    printf("\x1b[%d;1H\x1b[K\x1b[%d;1H\x1b[K", r_title, r_title + 1);
+    fflush(stdout);
+    kvid_tbox_clear_row(r_title);
+    kvid_tbox_clear_row(r_title + 1);
+    z_kar_title_hide_at = 0;
+}
+
+static void z_kar_tick_10ms(void) {
+    if (z_kar_title_hide_at > 0 && z_fm_frames >= z_kar_title_hide_at) {
+        z_kar_clear_title_now();
+    }
+}
+
 /* Prepare a Shift-JIS lyric buffer from a '> ...' line (converts UTF-8 kana -> SJIS) */
 static void z_kar_set_lyric(const char *s, int len, int upcoming_notes) {
     if (z_kar_active) {
-        /* Finish previous line in full Yellow (Human68k ESC[32m) and advance to next line */
-        printf("\r  >> \x1b[32m%s\x1b[0m\n", (const char *)z_kar_sjis);
-        fflush(stdout);
+        if (!g_kvid.active) {
+            /* Finish previous line in full Yellow (Human68k ESC[32m) and advance to next line */
+            printf("\r  >> \x1b[32m%s\x1b[0m\n", (const char *)z_kar_sjis);
+            fflush(stdout);
+        }
         z_kar_active = 0;
     }
     int i = 0, out = 0, nc = 0;
@@ -522,7 +562,23 @@ static void z_kar_set_lyric(const char *s, int len, int upcoming_notes) {
     z_kar_sung_notes = 0;
     z_kar_active = (nc > 0);
     if (z_kar_active) {
-        printf("  >> \x1b[33m%s\x1b[0m", (const char *)z_kar_sjis);
+        if (g_kvid.active) {
+            int r_lyric = g_kvid.is_256_mode ? 14 : 26;
+            int max_cols = g_kvid.is_256_mode ? 32 : 64;
+            if (z_kar_title_hide_at > 0) z_kar_clear_title_now();
+            printf("\x1b[%d;1H\x1b[K\x1b[%d;1H\x1b[K\x1b[%d;1H", r_lyric, r_lyric + 1, r_lyric);
+            int pad = z_kar_calc_pad((int)out);
+            kvid_tbox_set(r_lyric, pad - 1, (int)out + 2);
+            if ((int)out > max_cols) {
+                kvid_tbox_set(r_lyric + 1, 0, (int)out - max_cols + 1);
+            } else {
+                kvid_tbox_clear_row(r_lyric + 1);
+            }
+            z_kar_print_pad((int)out);
+            printf("\x1b[33m%s\x1b[0m", (const char *)z_kar_sjis);
+        } else {
+            printf("  >> \x1b[33m%s\x1b[0m", (const char *)z_kar_sjis);
+        }
         fflush(stdout);
     }
 }
@@ -534,7 +590,14 @@ static void z_kar_advance(void) {
     int ci = (z_kar_sung_notes * z_kar_nchars + z_kar_total_notes / 2) / z_kar_total_notes;
     if (ci > z_kar_nchars) ci = z_kar_nchars;
     int split = (int)z_kar_char_off[ci];
-    printf("\r  >> \x1b[32m");
+    if (g_kvid.active) {
+        int r_lyric = g_kvid.is_256_mode ? 14 : 26;
+        printf("\x1b[%d;1H", r_lyric);
+        z_kar_print_pad((int)z_kar_char_off[z_kar_nchars]);
+        printf("\x1b[32m");
+    } else {
+        printf("\r  >> \x1b[32m");
+    }
     if (split > 0) fwrite(z_kar_sjis, 1, (size_t)split, stdout);
     printf("\x1b[33m");
     if (z_kar_sjis[split]) fputs((const char *)(z_kar_sjis + split), stdout);
@@ -544,7 +607,14 @@ static void z_kar_advance(void) {
 
 static void z_kar_finish(void) {
     if (!z_kar_active) return;
-    printf("\r  >> \x1b[32m%s\x1b[0m\n", (const char *)z_kar_sjis);
+    if (g_kvid.active) {
+        int r_lyric = g_kvid.is_256_mode ? 14 : 26;
+        printf("\x1b[%d;1H", r_lyric);
+        z_kar_print_pad((int)z_kar_char_off[z_kar_nchars]);
+        printf("\x1b[32m%s\x1b[0m", (const char *)z_kar_sjis);
+    } else {
+        printf("\r  >> \x1b[32m%s\x1b[0m\n", (const char *)z_kar_sjis);
+    }
     fflush(stdout);
     z_kar_active = 0;
 }
@@ -579,7 +649,28 @@ static void z_kar_print_info(const char *s, int len) {
         }
     }
     buf[out] = '\0';
-    printf("  \x1b[31m%s\x1b[0m\n", (const char *)buf);
+    if (g_kvid.active) {
+        int r_title = g_kvid.is_256_mode ? 6 : 10;
+        int r_lyric = g_kvid.is_256_mode ? 14 : 26;
+        if (g_kvid.is_256_mode && z_kar_info_count == 1 && out > 32) {
+            /* Skip long multi-line credits in compact 32-col 256x256 mode */
+            z_kar_info_count++;
+            return;
+        }
+        int row = (z_kar_info_count < 2) ? (r_title + z_kar_info_count) : r_lyric;
+        if (z_kar_info_count < 2) {
+            /* Auto-hide title slightly above center after 3.5 seconds */
+            z_kar_title_hide_at = z_fm_frames + 350;
+        }
+        z_kar_info_count++;
+        printf("\x1b[%d;1H\x1b[K", row);
+        int pad = z_kar_calc_pad(out);
+        kvid_tbox_set(row, pad - 1, out + 2);
+        z_kar_print_pad(out);
+        printf("\x1b[31m%s\x1b[0m", (const char *)buf);
+    } else {
+        printf("  \x1b[31m%s\x1b[0m\n", (const char *)buf);
+    }
     fflush(stdout);
 }
 
@@ -623,13 +714,11 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
         title = "Chocho (Electric Piano FM Accomp)";
     }
 
-    printf("Singing: %s", title);
-    if (z_sing_cli_transpose != 0) printf(" (transpose %+d)", z_sing_cli_transpose);
-    printf("\n");
-
-    /* Pre-scan score for header directives: 'bgm <path>' and 'delay <cs>' */
+    /* Pre-scan score for header directives: 'bgm <path>', 'video <path>', and 'delay <cs>' */
     static char file_bgm_path[128];
+    static char file_video_path[128];
     file_bgm_path[0] = '\0';
+    file_video_path[0] = '\0';
     int file_delay_cs = 0;
     {
         int sl;
@@ -652,6 +741,16 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
                     file_bgm_path[bi] = '\0';
                     continue;
                 }
+                if (strncmp(q, "video", 5) == 0 && (q[5] == ' ' || q[5] == '\t')) {
+                    q += 5;
+                    while (*q == ' ' || *q == '\t') q++;
+                    int vi = 0;
+                    while (*q && *q != ' ' && *q != '\t' && *q != '\r' && *q != '\n' && vi < 127) {
+                        file_video_path[vi++] = *q++;
+                    }
+                    file_video_path[vi] = '\0';
+                    continue;
+                }
                 if (strncmp(q, "delay", 5) == 0 && (q[5] == ' ' || q[5] == '\t')) {
                     q += 5;
                     while (*q == ' ' || *q == '\t') q++;
@@ -663,6 +762,21 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
                 while (*q && *q != ' ' && *q != '\t' && *q != '\r' && *q != '\n') q++;
             }
         }
+    }
+
+    const char *use_video = z_kvid_disabled ? NULL
+                          : (z_kvid_path ? z_kvid_path
+                          : (file_video_path[0] ? file_video_path : NULL));
+    if (use_video && !g_kvid.active) {
+        kvid_open(use_video);
+    }
+
+    z_kar_info_count = 0;
+    z_kar_title_hide_at = 0;
+    if (!g_kvid.active) {
+        printf("Singing: %s", title);
+        if (z_sing_cli_transpose != 0) printf(" (transpose %+d)", z_sing_cli_transpose);
+        printf("\n");
     }
 
     const char *use_bgm = z_sing_bgm_disabled ? NULL
@@ -731,8 +845,8 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
         }
         tok[tl] = '\0';
 
-        /* Skip header directives already pre-scanned ('bgm <path>', 'delay <cs>') */
-        if (strcmp(tok, "bgm") == 0 || strcmp(tok, "delay") == 0) {
+        /* Skip header directives already pre-scanned ('bgm <path>', 'video <path>', 'delay <cs>') */
+        if (strcmp(tok, "bgm") == 0 || strcmp(tok, "video") == 0 || strcmp(tok, "delay") == 0) {
             while (*p == ' ' || *p == '\t') p++;
             while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
             continue;
