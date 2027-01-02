@@ -1512,7 +1512,7 @@ static const uint8_t DEFAULT_PICO_SJIS[] = {
 };
 
 static void print_help(void) {
-    printf("Koyori-TTS Zero/Pico for X68000 v1.13.1 (Zero 0-NN / YM2151 FM+Sing / Pico 996B NN + DIC.DAT + DMA)\n");
+    printf("Koyori-TTS Zero/Pico for X68000 v1.14.0 (Zero 0-NN / YM2151 FM+Sing / Pico 996B NN + DIC.DAT + DMA)\n");
     printf("Usage: koyori68k.x [options] [text]\n");
     printf("Options:\n");
     printf("  -zero     Use Koyori-TTS Zero engine (default, 0-NN, real-time on 10MHz -7k!)\n");
@@ -1668,7 +1668,7 @@ int main(int argc, char **argv) {
         z_sing_bgm_adpcm_mode = adpcm_mode;
         if (z_kvid_path && !z_kvid_disabled) kvid_open(z_kvid_path);
         if (!g_kvid.active) {
-            printf("Koyori-TTS Zero for X68000 v1.13.1 (YM2151 OPM Real-Time Singing%s)\n",
+            printf("Koyori-TTS Zero for X68000 v1.14.0 (YM2151 OPM Real-Time Singing%s)\n",
                    z_sing_bgm_path ? " + ADPCM BGM" : "");
         }
 #ifdef __m68k__
@@ -1680,7 +1680,7 @@ int main(int argc, char **argv) {
         if (had_kvid) kvid_close();
         if (notes < 0) return 1;
         if (had_kvid) {
-            printf("Koyori-TTS Zero for X68000 v1.13.1 (YM2151 OPM Real-Time Singing%s + KVID)\n",
+            printf("Koyori-TTS Zero for X68000 v1.14.0 (YM2151 OPM Real-Time Singing%s + KVID)\n",
                    z_sing_bgm_path ? " + ADPCM BGM" : "");
         }
         int elapsed_cs = t1.sec - t0.sec;
@@ -1707,10 +1707,10 @@ int main(int argc, char **argv) {
     int use_g2p = (g2p_mode > 0) || (g2p_mode == 0 && should_use_awa_g2p(text));
     if (use_g2p) dic_load(dic_path);
     if (z_fm_mode) {
-        printf("Koyori-TTS Zero for X68000 v1.13.1 (YM2151 OPM FM%s)\n",
+        printf("Koyori-TTS Zero for X68000 v1.14.0 (YM2151 OPM FM%s)\n",
                use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "");
     } else {
-        printf("Koyori-TTS %s for X68000 v1.13.1 (%d Hz ADPCM%s%s%s)\n",
+        printf("Koyori-TTS %s for X68000 v1.14.0 (%d Hz ADPCM%s%s%s)\n",
                zero_mode ? "Zero" : "Pico",
                sr, use_g2p ? (g_dic.loaded ? ", awa-g2p+DIC" : ", awa-g2p") : "",
                (!zero_mode && half_mode) ? ", 32ms-half" : "",
