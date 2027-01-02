@@ -646,6 +646,8 @@ static void z_push_2ms(const uint8_t *a, const uint8_t *b, uint8_t mix, int16_t 
     z_v_acc = 0; z_n_peak = 0; z_vf_peak = 0;
 }
 
+static int z_speed_pct = 100; /* Speech speed scale 50..400% */
+
 static void z_speak_phone_fm(void) {
     uint8_t p = z_context[WINDOW] & Z_MASK;
     const uint8_t *leaf = z_select_leaf(z_context[WINDOW - 1] & Z_MASK, p, z_context[WINDOW + 1] & Z_MASK);
@@ -671,7 +673,10 @@ static void z_speak_phone_fm(void) {
     if (dur < -28) dur = -28;
     if (dur > 36)  dur = 36;
     int16_t len = (int16_t)(((int16_t)leaf[0] * (64 + dur) + 32) >> 6);
-    if (len < 8)   len = 8;
+    if (z_speed_pct != 100) {
+        len = (int16_t)(((int32_t)len * 100 + (z_speed_pct >> 1)) / z_speed_pct);
+    }
+    if (len < 4)   len = 4;
     if (len > 240) len = 240;
     leaf += 3;
 
@@ -1433,6 +1438,9 @@ int koyorid_entry(uint32_t mcb_addr, const uint8_t *cmdline) {
         } else if ((strcmp(argv[i], "-formant") == 0 || strcmp(argv[i], "-fmt") == 0) && i + 1 < argc) {
             int v = k_atoi(argv[++i]);
             if (v >= 50 && v <= 150) opt_fmt = v;
+        } else if ((strcmp(argv[i], "-speed") == 0 || strcmp(argv[i], "-spd") == 0) && i + 1 < argc) {
+            int v = k_atoi(argv[++i]);
+            if (v >= 50 && v <= 400) z_speed_pct = v;
         } else if (strcmp(argv[i], "-dev") == 0 && i + 1 < argc) {
             dev_name = argv[++i];
         } else if (strcmp(argv[i], "-trap") == 0 && i + 1 < argc) {

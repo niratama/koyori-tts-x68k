@@ -1126,6 +1126,8 @@ static __attribute__((noinline)) void z_sound(const uint8_t *a, const uint8_t *b
     z_flush_dma_chunk();
 }
 
+static int z_speed_pct = 100; /* Speech speed scale 50..400% (100=1.0x, 400=4.0x) */
+
 static void z_speak_phone(void) {
     uint8_t p = z_context[WINDOW] & Z_MASK;
     const uint8_t *leaf = z_select_leaf(z_context[WINDOW - 1] & Z_MASK, p, z_context[WINDOW + 1] & Z_MASK);
@@ -1151,7 +1153,10 @@ static void z_speak_phone(void) {
     if (dur < -28) dur = -28;
     if (dur > 36)  dur = 36;
     int16_t len = (int16_t)(((int16_t)leaf[0] * (64 + dur) + 32) >> 6);
-    if (len < 8)   len = 8;
+    if (z_speed_pct != 100) {
+        len = (int16_t)(((int32_t)len * 100 + (z_speed_pct >> 1)) / z_speed_pct);
+    }
+    if (len < 4)   len = 4;
     if (len > 240) len = 240;
     leaf += 3;
 

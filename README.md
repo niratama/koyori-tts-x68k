@@ -39,7 +39,7 @@
 
 ## X68000 (Human68k) での使い方
 
-ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.15.2.x`・`bin/koyorid_1.14.0.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT` ＋ サンプル曲 `songs/`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases)（`DIC_LARGE.DAT`・`DIC_MEGA.DAT` 含む）から入手できます。
+ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.15.3.x`・`bin/koyorid_1.15.3.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT` ＋ サンプル曲 `songs/`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases)（`DIC_LARGE.DAT`・`DIC_MEGA.DAT` 含む）から入手できます。
 
 ```text
 C>koyori68k.x -help
@@ -65,6 +65,7 @@ C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 | `-singfile <path>` | スコアテキストファイルからリアルタイム歌唱（`-sf` も可、最大 16 KB、`songs/sakura.txt`, `songs/chocho.txt`, `songs/hotaru.txt`, `songs/saints.txt` 同梱） |
 | `-male` | 男性声プリセット（フォルマント 80%＋胸声 F0 ブースト、`-fm` 読み上げ時はピッチ 55%） |
 | `-formant <pct>` | フォルマント周波数倍率（`-fmt` も可、`50`〜`150`、既定 `100`。`80`＝男性、`120`＝高め/子ども声） |
+| `-speed <pct>` | Zero / `-fm` / `koyorid.x` 発声の話速倍率（`-spd` も可、`50`〜`400`%、既定 `100`＝1.0×、`400`＝4.0×高速読み上げ） |
 | `-bgm <path>` | `-sing` / `-singfile` 中に生 OKI ADPCM 伴奏ファイルを DMA 同時再生（デフォルト 15.625 kHz、`-7k` で 7.8125 kHz、Ch 6 は自動ミュート） |
 | `-nobgm` | スコアファイル内の `bgm` / `delay` 指定を無視し、YM2151 単体（Ch 6 伴奏）で即再生 |
 | `-video <path>` | KVID 16 色 / 256 色 GVRAM 動画を再生（`-vid` も可。`-sing` / `-singfile` と併用で同期再生＋黒バック付きカラオケ MV 表示、単独指定で動画単体ベンチマーク再生） |
@@ -182,6 +183,7 @@ C>koyorid.x -r                   (常駐解除・メモリ解放)
 | `male` / `female` | 声質切替（`male`＝フォルマント 80%＋胸声ブースト、`female`＝標準 100%） |
 | `formant <pct>` | スコア内でのフォルマント倍率指定（`50`〜`150`、例：`formant 80`, `formant 120`） |
 | `pitch <pct>` | スコア内 `$ <text>` セリフ発声時のピッチ倍率指定（`40`〜`150`、例：`pitch 50`＝低めの男性語り、`pitch 80`＝若め） |
+| `speed <pct>` | スコア内 `$ <text>` セリフ発声時の話速倍率指定（`50`〜`400`%、例：`speed 150`＝1.5 倍速） |
 
 ---
 
@@ -243,6 +245,21 @@ C>koyorid.x -r                   (常駐解除・メモリ解放)
 .\build_x68k.ps1
 .\build_koyorid.ps1
 ```
+
+---
+
+## 上流リポジトリ参照元（Upstream）
+
+本プロジェクトは以下の上流リポジトリのアルゴリズム・データ・仕様をベースに X68000 向けに移植・再構成しています（最終確認コミット）：
+
+| リポジトリ | 参照コミット | 取り込み対象 |
+|---|---|---|
+| [yossy79/Koyori-TTS-Zero](https://github.com/yossy79/Koyori-TTS-Zero) | `e86a5df` (2026-12-28) | Zero 決定木・韻律モデル・波形/FM 合成の原型 |
+| [yossy79/Koyori-TTS-Pico](https://github.com/yossy79/Koyori-TTS-Pico) | `19c5507` (2026-12-28) | Pico 996 B 音声モデル（KYR4） |
+| [yossy79/Koyori-TTS-Nano](https://github.com/yossy79/Koyori-TTS-Nano) | `a07b6a5` (2027-01-02) | PR #7 最大 4 倍速読み上げ（`-speed` 50〜400%）の着想 |
+| [ksasao/koyori-tts-pico-for-arduino](https://github.com/ksasao/koyori-tts-pico-for-arduino) | `53a4c83` (2026-12-27) | Pico 固定小数点 C++ 推論・パルス重畳加算ボコーダの原型 |
+| [ksasao/koyori-tts-pico-for-msx](https://github.com/ksasao/koyori-tts-pico-for-msx) | `57bcc47` (2026-12-29) | レトロ機向け固定小数点最適化の参考 |
+| [sizumita/awa-tts](https://github.com/sizumita/awa-tts) (`src/awa_g2p.cpp`) | `af1a0b2` (2026-12-27) | `awa-g2p` 漢字・英数・数字 G2P（Shift-JIS 対応移植） |
 
 ---
 

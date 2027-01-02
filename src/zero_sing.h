@@ -1263,6 +1263,13 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
             if (pp >= 40 && pp <= 150) z_fm_pitch_pct = pp;
             continue;
         }
+        if (strcmp(tok, "speed") == 0) {
+            while (*p == ' ' || *p == '\t') p++;
+            int sp = 0;
+            while (*p >= '0' && *p <= '9') { sp = sp * 10 + (*p - '0'); p++; }
+            if (sp >= 50 && sp <= 400) z_speed_pct = sp;
+            continue;
+        }
 
         /* Breath control directive: breath on / breath off */
         if (strcmp(tok, "breath") == 0) {
