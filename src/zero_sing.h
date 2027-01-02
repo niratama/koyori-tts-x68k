@@ -203,9 +203,15 @@ static void z_sing_accomp_stop(void) {
 
 static void z_kar_tick_10ms(void);
 
+/* Expression / breath state (10ms singing tick modifiers) */
+static int z_sing_breath_tl = 127; /* Ch 7 soft breath/whisper TL for current tick (auto-resets to 127) */
+static int z_sing_expr_dyn  = 256; /* Current dynamics (165=p .. 288=ff) for spectral brightness/passion */
+
 /* Render one 10 ms singing frame on YM2151 Ch 0-5 & Ch 7 (allow_noise: 1=consonant, 0=clean vowel) */
 static void z_sing_tick_10ms(const uint8_t *a, const uint8_t *b, uint8_t mix,
                              int pitch_q6, int env_q8, int allow_noise) {
+    int breath_tl = z_sing_breath_tl;
+    z_sing_breath_tl = 127; /* auto-reset each 10ms tick */
     z_fm_frames++;
     int audio_behind = 0;
 #ifdef __m68k__
@@ -240,7 +246,13 @@ static void z_sing_tick_10ms(const uint8_t *a, const uint8_t *b, uint8_t mix,
         z_opm_write(0x60 + 0x10 + 4, 127);
         z_opm_write(0x60 + 0x18 + 4, 127);
         z_opm_write(0x60 + 0x10 + 5, 127);
-        z_opm_write(0x60 + 0x18 + 7, 127);
+        if (breath_tl < 127) {
+            /* Soft inhaled breath sound on YM2151 Ch 7 hardware noise */
+            z_opm_write(0x0F, (uint8_t)(0x80 | 24));
+            z_opm_write(0x60 + 0x18 + 7, z_clamp_tl(breath_tl));
+        } else {
+            z_opm_write(0x60 + 0x18 + 7, 127);
+        }
         if (!audio_behind) kvid_poll_sync((uint32_t)z_fm_frames);
         z_kar_tick_10ms();
         return;
@@ -258,6 +270,18 @@ static void z_sing_tick_10ms(const uint8_t *a, const uint8_t *b, uint8_t mix,
     uint8_t kc_oct = ((kc & 0x70) < 0x70) ? (uint8_t)(kc + 0x10) : kc;
     int f0_hz = z_sing_pitch_to_hz(pitch_q6);
 
+    /* Dynamics & pitch-linked vocal timbre ("passion" on f/ff/high notes, "soft/whisper" on p/mp) */
+    int passion = 0, soft = 0;
+    if (!allow_noise) {
+        if (z_sing_expr_dyn >= 256) passion += (z_sing_expr_dyn - 228) >> 4;
+        if (f0_hz >= 340) passion += (f0_hz - 320) >> 6;
+        if (passion > 4) passion = 4;
+        if (z_sing_expr_dyn <= 196) {
+            soft = (228 - z_sing_expr_dyn) >> 4;
+            if (soft > 4) soft = 4;
+        }
+    }
+
     if (v_sum > 3) {
         int w_b = (int)mix;
         int w_a = 128 - w_b;
@@ -272,8 +296,16 @@ static void z_sing_tick_10ms(const uint8_t *a, const uint8_t *b, uint8_t mix,
         }
         f_hz[3] = ((fa[3] * w_a + fb[3] * w_b + 64) >> 7) * 25;
         f_tl[3] = (fa[7] * w_a + fb[7] * w_b + 64) >> 7;
-        if (z_fm_formant_pct != 100) {
-            for (k = 0; k < 4; k++) f_hz[k] = (f_hz[k] * z_fm_formant_pct) / 100;
+
+        /* Subtle high-register formant lift (+1..4%) for open high notes */
+        int fmt_scale = z_fm_formant_pct;
+        if (f0_hz > 350) {
+            int lift = (f0_hz - 350) >> 5;
+            if (lift > 4) lift = 4;
+            fmt_scale += lift;
+        }
+        if (fmt_scale != 100) {
+            for (k = 0; k < 4; k++) f_hz[k] = (f_hz[k] * fmt_scale) / 100;
         }
 
         int vg = v_sum * 3;
@@ -286,17 +318,19 @@ static void z_sing_tick_10ms(const uint8_t *a, const uint8_t *b, uint8_t mix,
         z_opm_write(0x2B, kc);     z_opm_write(0x33, kf);
         z_opm_write(0x2C, kc_oct); z_opm_write(0x34, kf);
 
-        z_opm_write(0x60 + 0x00 + 0, z_clamp_tl(bw_tl[0]));
-        z_opm_write(0x60 + 0x00 + 1, z_clamp_tl(bw_tl[0]));
-        z_opm_write(0x60 + 0x08 + 0, z_clamp_tl(bw_tl[1]));
-        z_opm_write(0x60 + 0x08 + 1, z_clamp_tl(bw_tl[1]));
-        z_opm_write(0x60 + 0x00 + 2, z_clamp_tl(bw_tl[2]));
-        z_opm_write(0x60 + 0x08 + 2, z_clamp_tl(bw_tl[2]));
+        /* Modulator bandwidth sharpened on passionate f/ff, softened on p/mp */
+        int bw_delta = soft - passion;
+        z_opm_write(0x60 + 0x00 + 0, z_clamp_tl(bw_tl[0] + bw_delta));
+        z_opm_write(0x60 + 0x00 + 1, z_clamp_tl(bw_tl[0] + bw_delta));
+        z_opm_write(0x60 + 0x08 + 0, z_clamp_tl(bw_tl[1] + bw_delta));
+        z_opm_write(0x60 + 0x08 + 1, z_clamp_tl(bw_tl[1] + bw_delta));
+        z_opm_write(0x60 + 0x00 + 2, z_clamp_tl(bw_tl[2] + bw_delta));
+        z_opm_write(0x60 + 0x08 + 2, z_clamp_tl(bw_tl[2] + bw_delta));
 
-        z_opm_set_formant_pair(f_hz[0], f0_hz,      base_tl + f_tl[0],     0x10 + 0, 0x10 + 1);
-        z_opm_set_formant_pair(f_hz[1], f0_hz,      base_tl + f_tl[1],     0x18 + 0, 0x18 + 1);
-        z_opm_set_formant_pair(f_hz[2], f0_hz,      base_tl + f_tl[2] + 2, 0x10 + 2, 0x18 + 2);
-        z_opm_set_formant_pair(f_hz[3], f0_hz << 1, base_tl + f_tl[3] + 7, 0x10 + 4, 0x18 + 4);
+        z_opm_set_formant_pair(f_hz[0], f0_hz,      base_tl + f_tl[0],                  0x10 + 0, 0x10 + 1);
+        z_opm_set_formant_pair(f_hz[1], f0_hz,      base_tl + f_tl[1],                  0x18 + 0, 0x18 + 1);
+        z_opm_set_formant_pair(f_hz[2], f0_hz,      base_tl + f_tl[2] + 2 - passion + soft, 0x10 + 2, 0x18 + 2);
+        z_opm_set_formant_pair(f_hz[3], f0_hz << 1, base_tl + f_tl[3] + 7 - passion + soft, 0x10 + 4, 0x18 + 4);
         z_opm_write(0x60 + 0x18 + 3, z_clamp_tl(base_tl + (z_fm_formant_pct < 90 ? 8 : 11)));
     } else {
         z_opm_write(0x60 + 0x10 + 0, 127);
@@ -327,12 +361,19 @@ static void z_sing_tick_10ms(const uint8_t *a, const uint8_t *b, uint8_t mix,
         z_opm_write(0x60 + 0x10 + 5, 127);
     }
 
-    /* Unvoiced consonant / plosive noise on Ch 7 (consonants only) */
+    /* Unvoiced consonant / plosive noise, or soft breath/whisper overlay on Ch 7 */
     if (allow_noise && n_sum > 16 && n_sum > v_sum) {
         int ng = n_sum - v_sum;
         if (ng > 255) ng = 255;
         z_opm_write(0x0F, (uint8_t)(0x80 | (cur_nfrq & 0x1F)));
         z_opm_write(0x60 + 0x18 + 7, z_clamp_tl((int)Z_OPM_GAIN_TL[ng] + 25));
+    } else if (breath_tl < 127) {
+        z_opm_write(0x0F, (uint8_t)(0x80 | 22));
+        z_opm_write(0x60 + 0x18 + 7, z_clamp_tl(breath_tl));
+    } else if (soft >= 2 && v_sum > 8) {
+        /* Subtle whisper airiness on p / mp soft singing */
+        z_opm_write(0x0F, (uint8_t)(0x80 | 22));
+        z_opm_write(0x60 + 0x18 + 7, (uint8_t)(60 - (soft - 2) * 2));
     } else {
         z_opm_write(0x60 + 0x18 + 7, 127);
     }
@@ -741,6 +782,80 @@ static int z_kar_count_upcoming_notes(const char * const *lines, int cur_li, con
     return count;
 }
 
+/* Peek next musical event (note or rest) for consonant preroll & phrase-end breath detection.
+ * Returns: 1 if next event is a note (with optional c_leaf_out/c_ticks_out/midi_out), 0 if rest/end. */
+static int z_sing_peek_next_event(const char * const *lines, int cur_li, const char *cur_p,
+                                  int bpm, int transpose,
+                                  const uint8_t **c_leaf_out, int *c_ticks_out, int *midi_out) {
+    if (c_leaf_out) *c_leaf_out = NULL;
+    if (c_ticks_out) *c_ticks_out = 0;
+    if (midi_out) *midi_out = 0;
+    int li;
+    for (li = cur_li; lines[li] != NULL; li++) {
+        const char *q = (li == cur_li) ? cur_p : lines[li];
+        while (*q) {
+            while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+            if (!*q) break;
+            if (*q == '#' || *q == ';' || *q == '>' || *q == '!') {
+                while (*q && *q != '\n') q++;
+                continue;
+            }
+            char tok[64];
+            int tl = 0;
+            while (*q && *q != ' ' && *q != '\t' && *q != '\r' && *q != '\n' && tl < 63) {
+                tok[tl++] = *q++;
+            }
+            tok[tl] = '\0';
+            if (strcmp(tok, "bgm") == 0 || strcmp(tok, "video") == 0 ||
+                strcmp(tok, "delay") == 0 || strcmp(tok, "formant") == 0 ||
+                strcmp(tok, "breath") == 0) {
+                while (*q == ' ' || *q == '\t') q++;
+                while (*q && *q != ' ' && *q != '\t' && *q != '\r' && *q != '\n') q++;
+                continue;
+            }
+            if (tok[0] == 'w' || tok[0] == 'W') {
+                if (tok[1] >= '0' && tok[1] <= '9') return 0; /* explicit wait = phrase break */
+            }
+            if ((tok[0] == 'r' || tok[0] == 'R') && tok[1] == ':') return 0; /* rest */
+            char *at_p = strchr(tok, '@');
+            if (at_p) *at_p = '\0';
+            int slen = (int)strlen(tok);
+            if (slen > 0 && tok[slen - 1] == '!') tok[slen - 1] = '\0';
+            char *c1 = strchr(tok, ':');
+            if (!c1) continue; /* directive like p/f/v2/tr+1/epiano/male */
+            *c1 = '\0';
+            char *c2 = strchr(c1 + 1, ':');
+            if (!c2) continue;
+            *c2 = '\0';
+            int midi = z_sing_parse_midi(c1 + 1, NULL);
+            if (midi < 24 || midi > 108) return 0;
+            midi += transpose;
+            if (midi < 36) midi = 36;
+            if (midi > 95) midi = 95;
+            if (midi_out) *midi_out = midi;
+            if (!(tok[0] == '-' && tok[1] == '\0')) {
+                uint8_t c_ph = 0, v_ph = 0;
+                if (z_sing_syllable_phones(tok, &c_ph, &v_ph) > 0 && c_ph) {
+                    const uint8_t *cl = z_select_leaf(4, c_ph, v_ph);
+                    int dummy_rem = 0;
+                    int nticks = z_sing_parse_len_acc(c2 + 1, bpm, &dummy_rem);
+                    int ct = (cl[0] + 2) / 5;
+                    if (ct < 4) ct = 4;
+                    if (ct > 7) ct = 7;
+                    if (ct > (nticks * 2) / 5) ct = (nticks * 2) / 5;
+                    if (c_leaf_out) *c_leaf_out = cl;
+                    if (c_ticks_out) *c_ticks_out = ct;
+                }
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Soft inhaled breath curve (12 ticks = 120 ms, YM2151 Ch 7 TL) */
+static const uint8_t Z_SING_BREATH_CURVE[12] = { 54, 46, 40, 36, 35, 36, 39, 43, 48, 54, 60, 127 };
+
 /* Sing a score string in real time via YM2151 (Ch 0-5 + Ch 7 voice, Ch 6 accompaniment) */
 static int synthesize_koyori_sing_x68k(const char *score_arg) {
     const char *custom_lines[2] = { score_arg, NULL };
@@ -843,13 +958,17 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
     int bpm = 96;
     int tick_rem = 0;
     int transpose = z_sing_cli_transpose;
-    int dyn_env = 256;    /* Dynamics: p=165, mp=196, mf=228, f=256, ff=284 */
+    int dyn_env = 256;    /* Dynamics: p=165, mp=196, mf=228, f=256, ff=288 */
+    z_sing_expr_dyn = dyn_env;
+    z_sing_breath_tl = 127;
+    int breath_enabled = 1;
     int vib_depth = 12;   /* Vibrato: v0=0, v1=8, v2=12, v3=18 */
     int cur_pitch_q6 = 0;
     const uint8_t *prev_leaf = NULL;
     uint8_t prev_v_ph = Z_PAUSE;
     int vib_phase = 0;
     int notes_sung = 0;
+    int preroll_done = 0; /* Consonant ticks already emitted at tail of previous note/rest */
     int li;
 
     for (li = 0; lines[li] != NULL; li++) {
@@ -923,12 +1042,21 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
             continue;
         }
 
+        /* Breath control directive: breath on / breath off */
+        if (strcmp(tok, "breath") == 0) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (strncmp(p, "off", 3) == 0) breath_enabled = 0;
+            else if (strncmp(p, "on", 2) == 0) breath_enabled = 1;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+            continue;
+        }
+
         /* Dynamics directives: p / mp / mf / f / ff */
-        if (strcmp(tok, "p") == 0)  { dyn_env = 165; continue; }
-        if (strcmp(tok, "mp") == 0) { dyn_env = 196; continue; }
-        if (strcmp(tok, "mf") == 0) { dyn_env = 228; continue; }
-        if (strcmp(tok, "f") == 0)  { dyn_env = 256; continue; }
-        if (strcmp(tok, "ff") == 0) { dyn_env = 288; continue; }
+        if (strcmp(tok, "p") == 0)  { dyn_env = 165; z_sing_expr_dyn = dyn_env; continue; }
+        if (strcmp(tok, "mp") == 0) { dyn_env = 196; z_sing_expr_dyn = dyn_env; continue; }
+        if (strcmp(tok, "mf") == 0) { dyn_env = 228; z_sing_expr_dyn = dyn_env; continue; }
+        if (strcmp(tok, "f") == 0)  { dyn_env = 256; z_sing_expr_dyn = dyn_env; continue; }
+        if (strcmp(tok, "ff") == 0) { dyn_env = 288; z_sing_expr_dyn = dyn_env; continue; }
 
         /* Vibrato depth directives: v0 / v1 / v2 / v3 */
         if (tok[0] == 'v' && tok[1] >= '0' && tok[1] <= '3' && tok[2] == '\0') {
@@ -988,8 +1116,39 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
             }
             int ticks = z_sing_parse_len_acc(tok + 2, bpm, &tick_rem);
             if (ch6_on && accomp_midi > 0) z_sing_accomp_trigger(accomp_midi, accomp_chord);
+
+            const uint8_t *next_cl = NULL;
+            int next_ct = 0, next_midi = 0;
+            int next_is_note = z_sing_peek_next_event(lines, li, p, bpm, transpose, &next_cl, &next_ct, &next_midi);
+            int pre = (next_is_note && next_cl && next_ct >= 4 && ticks >= 8) ? (next_ct - 2) : 0;
+            if (pre > 3) pre = 3;
+            int silent_ticks = ticks - pre;
+            int breath_len = (breath_enabled && next_is_note && silent_ticks >= 25) ? 12 : 0;
+            int breath_start = silent_ticks - breath_len;
+
             int t;
-            for (t = 0; t < ticks; t++) z_sing_tick_10ms(NULL, NULL, 0, cur_pitch_q6, 0, 0);
+            for (t = 0; t < silent_ticks; t++) {
+                if (breath_len > 0 && t >= breath_start) {
+                    z_sing_breath_tl = Z_SING_BREATH_CURVE[t - breath_start];
+                }
+                z_sing_tick_10ms(NULL, NULL, 0, cur_pitch_q6, 0, 0);
+            }
+            /* Consonant preroll at tail of rest so upcoming vowel lands right on the beat */
+            if (pre > 0) {
+                const uint8_t *ck = next_cl + 3;
+                int pre_q6 = (next_midi << 6) - 64; /* gentle scoop into phrase onset */
+                cur_pitch_q6 = pre_q6;
+                for (t = 0; t < pre; t++) {
+                    int kpos = (t * (KNOTS - 1) * 128) / (next_ct > 1 ? (next_ct - 1) : 1);
+                    int kidx = kpos >> 7;
+                    if (kidx >= KNOTS - 1) { kidx = KNOTS - 2; kpos = (KNOTS - 1) * 128; }
+                    uint8_t mix = (uint8_t)(kpos & 127);
+                    z_sing_tick_10ms(ck + kidx * 4, ck + (kidx + 1) * 4, mix, cur_pitch_q6, dyn_env, 1);
+                }
+                preroll_done = pre;
+            } else {
+                preroll_done = 0;
+            }
             prev_leaf = NULL;
             continue;
         }
@@ -1014,11 +1173,22 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
         if (midi > 95) midi = 95;
         int ticks = z_sing_parse_len_acc(c2 + 1, bpm, &tick_rem);
         int target_q6 = midi << 6;
+        int is_phrase_head = (prev_leaf == NULL);
         if (cur_pitch_q6 == 0) cur_pitch_q6 = target_q6;
 
         if (ch6_on && accomp_midi > 0) z_sing_accomp_trigger(accomp_midi, accomp_chord);
 
         int is_slur = (tok[0] == '-' && tok[1] == '\0' && prev_leaf != NULL);
+
+        /* Natural vocal scoop on phrase head or large upward leap (>= 5 semitones) */
+        if (!is_slur && preroll_done == 0) {
+            if (is_phrase_head) {
+                cur_pitch_q6 = target_q6 - 72; /* ~1.1 semitone scoop-up */
+            } else if (target_q6 - cur_pitch_q6 >= 5 * 64) {
+                cur_pitch_q6 = target_q6 - 96; /* smooth upward leap approach */
+            }
+        }
+
         uint8_t c_ph = 0, v_ph = 0;
         const uint8_t *c_leaf = NULL;
         const uint8_t *v_leaf = NULL;
@@ -1029,7 +1199,7 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
             v_ph = prev_v_ph;
         } else {
             int np = z_sing_syllable_phones(tok, &c_ph, &v_ph);
-            if (np == 0) continue;
+            if (np == 0) { preroll_done = 0; continue; }
             /* Always use voiced vowel /a/ (4) context for sung vowel so i/u never devoice! */
             if (c_ph) {
                 c_leaf = z_select_leaf(4, c_ph, v_ph);
@@ -1046,10 +1216,14 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
         }
 
         int t;
-        /* 1. Consonant onset (if present) */
-        if (c_leaf && c_ticks > 0) {
+        int c_start = (c_leaf && preroll_done > 0 && preroll_done < c_ticks) ? preroll_done : 0;
+        int c_rem = (c_leaf && c_ticks > c_start) ? (c_ticks - c_start) : 0;
+        preroll_done = 0;
+
+        /* 1. Remaining consonant onset (after any preroll emitted at previous tail) */
+        if (c_leaf && c_rem > 0) {
             const uint8_t *ck = c_leaf + 3;
-            for (t = 0; t < c_ticks; t++) {
+            for (t = c_start; t < c_ticks; t++) {
                 cur_pitch_q6 += (target_q6 - cur_pitch_q6) >> 1;
                 int kpos = (t * (KNOTS - 1) * 128) / (c_ticks > 1 ? (c_ticks - 1) : 1);
                 int kidx = kpos >> 7;
@@ -1059,26 +1233,41 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
             }
         }
 
-        /* 2. Sustained vowel body with portamento, vibrato, staccato cut, and dynamics */
-        int v_ticks = ticks - c_ticks;
+        /* Peek next note for consonant preroll & phrase-tail airy release */
+        const uint8_t *next_cl = NULL;
+        int next_ct = 0, next_midi = 0;
+        int next_is_note = z_sing_peek_next_event(lines, li, p, bpm, transpose, &next_cl, &next_ct, &next_midi);
+
+        /* 2. Sustained vowel body with portamento, vibrato, jitter, tail breath, and preroll */
+        int v_ticks = ticks - c_rem;
         int gap_ticks = 0;
         if (staccato && v_ticks >= 8) {
             gap_ticks = 2; /* 20 ms crisp sokuon/staccato gap without swallowing short notes */
             v_ticks -= gap_ticks;
         }
+        int next_pre = (!staccato && next_is_note && next_cl && next_ct >= 4 && v_ticks >= 14) ? (next_ct - 2) : 0;
+        if (next_pre > 3) next_pre = 3;
+        int v_body = v_ticks - next_pre;
+        int airy_tail = (breath_enabled && !staccato && next_pre == 0 &&
+                         ((!next_is_note && v_body >= 22) || v_body >= 36)) ? 6 : 0;
+
         const uint8_t *vk = v_leaf + 3;
         int mid_k = KNOTS / 2;
-        for (t = 0; t < v_ticks; t++) {
+        for (t = 0; t < v_body; t++) {
             /* Smooth portamento glide (~30-40 ms) */
             cur_pitch_q6 += (target_q6 - cur_pitch_q6) >> 2;
-            /* Gentle 5.5 Hz vibrato ramping in after 200 ms (20 ticks) */
+            /* Gentle 5.5 Hz vibrato ramping in after 200 ms + subtle ±2-cent slow jitter */
             int vib = 0;
             if (vib_depth > 0 && t >= 20) {
                 int depth = (t < 44) ? ((t - 20) * vib_depth) / 24 : vib_depth;
                 vib = (Z_SING_VIB_SIN[vib_phase & 31] * depth) >> 6;
                 vib_phase = (vib_phase + 2) & 31; /* ~6 Hz at 100 Hz tick rate */
-            } else if (!is_slur && t == 0) {
-                vib_phase = 0;
+            } else {
+                if (!is_slur && t == 0) vib_phase = 0;
+                if (vib_depth > 0 && t >= 6) {
+                    /* Very subtle organic pitch micro-drift (~±2 cents) before vibrato enters */
+                    vib = Z_SING_VIB_SIN[(t >> 1) & 31] >> 6;
+                }
             }
 
             /* Knot interpolation: 0->mid over first 4 ticks, hold mid */
@@ -1096,10 +1285,34 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
 
             /* Musical phrasing envelope scaled by dynamics (p..ff) */
             int env = dyn_env;
+            int tail_fall = 0;
             if (!is_slur && c_ticks == 0 && t < 2) env = (dyn_env * (160 + t * 48)) >> 8;
-            if (v_ticks >= 12 && t >= v_ticks - 3) env = (dyn_env * (160 + (v_ticks - 1 - t) * 32)) >> 8;
+            if (airy_tail > 0 && t >= v_body - airy_tail) {
+                /* Natural long-note release: gentle decrescendo, tiny pitch fall, airy breath */
+                int rem = v_body - 1 - t; /* airy_tail-1 .. 0 */
+                int step = airy_tail - rem; /* 1 .. airy_tail */
+                env = (dyn_env * (112 + rem * 24)) >> 8;
+                tail_fall = -step * 2;
+                z_sing_breath_tl = 54 - rem;
+            } else if (v_body >= 12 && t >= v_body - 3 && next_pre == 0) {
+                env = (dyn_env * (160 + (v_body - 1 - t) * 32)) >> 8;
+            }
 
-            z_sing_tick_10ms(ka, kb, mix, cur_pitch_q6 + vib, env, 0);
+            z_sing_tick_10ms(ka, kb, mix, cur_pitch_q6 + vib + tail_fall, env, 0);
+        }
+        /* Consonant preroll for next note borrowed from tail of current vowel (zero timing drift!) */
+        if (next_pre > 0) {
+            const uint8_t *ck = next_cl + 3;
+            int next_q6 = next_midi << 6;
+            for (t = 0; t < next_pre; t++) {
+                cur_pitch_q6 += (next_q6 - cur_pitch_q6) >> 2;
+                int kpos = (t * (KNOTS - 1) * 128) / (next_ct > 1 ? (next_ct - 1) : 1);
+                int kidx = kpos >> 7;
+                if (kidx >= KNOTS - 1) { kidx = KNOTS - 2; kpos = (KNOTS - 1) * 128; }
+                uint8_t mix = (uint8_t)(kpos & 127);
+                z_sing_tick_10ms(ck + kidx * 4, ck + (kidx + 1) * 4, mix, cur_pitch_q6, dyn_env, 1);
+            }
+            preroll_done = next_pre;
         }
         for (t = 0; t < gap_ticks; t++) {
             z_sing_tick_10ms(NULL, NULL, 0, cur_pitch_q6, 0, 0);
