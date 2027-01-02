@@ -863,6 +863,10 @@ typedef struct __attribute__((packed)) {
     int               *p_fmt_pct;
     int               *p_pitch_pct;
     void             (*p_stop_fn)(void);
+    int8_t             trap_no;      /* 0..7, or -1 if disabled */
+    uint8_t            pad_align;
+    uint32_t           old_trap_vec;
+    void              *trap_entry;
 } KoyoriDevBlock;
 
 typedef struct __attribute__((packed)) {
@@ -949,6 +953,71 @@ static void koyorid_shutdown_hw(void) {
     g_fmq_head = g_fmq_tail;
 #endif
 }
+
+/* ==========================================================================
+ * 4b. External App TRAP API (default TRAP #6, signature "KOYORID\0" at -8)
+ *   d0.w = function:
+ *     0x00 VERSION   -> d0 = 0x00000400 (v0.4)
+ *     0x01 SPEAK     -> a1 = NUL-terminated text; returns queued frames
+ *     0x02 STOP      -> stop & flush queue; returns 0
+ *     0x03 STATUS    -> returns queued frames (0 = idle, >0 = speaking, 10ms/frame)
+ *     0x04 SET_VOICE -> d1 = formant% (50..150, 0=keep, -1=male, -2=female),
+ *                       d2 = pitch%   (40..150, 0=keep); returns (fmt<<16)|pitch
+ *     0x05 GET_UTTS  -> returns total utterances spoken
+ *     0x06 GET_VOICE -> returns (formant_pct << 16) | pitch_pct
+ * ========================================================================== */
+#define KOYORID_API_VERSION 0x00000100UL /* API v1.0 */
+
+uint32_t koyorid_trap_dispatch(uint32_t fn, const char *str_a1, int32_t d1, int32_t d2) {
+    switch (fn & 0xFFFFU) {
+        case 0x00:
+            return KOYORID_API_VERSION;
+        case 0x01:
+            if (str_a1 && *str_a1) koyorid_enqueue_line(str_a1);
+            return (uint32_t)((g_fmq_head - g_fmq_tail) & FMQ_MASK);
+        case 0x02:
+            g_fmq_head = g_fmq_tail;
+            return 0;
+        case 0x03:
+            return (uint32_t)((g_fmq_head - g_fmq_tail) & FMQ_MASK);
+        case 0x04:
+            if (d1 == -1) {
+                g_formant_pct = 80; g_pitch_pct = 55;
+            } else if (d1 == -2) {
+                g_formant_pct = 100; g_pitch_pct = 100;
+            } else {
+                if (d1 >= 50 && d1 <= 150) g_formant_pct = (int)d1;
+                if (d2 >= 40 && d2 <= 150) g_pitch_pct   = (int)d2;
+            }
+            return ((uint32_t)g_formant_pct << 16) | (uint32_t)(g_pitch_pct & 0xFFFF);
+        case 0x05:
+            return g_total_utts;
+        case 0x06:
+            return ((uint32_t)g_formant_pct << 16) | (uint32_t)(g_pitch_pct & 0xFFFF);
+        default:
+            return 0xFFFFFFFFUL;
+    }
+}
+
+#ifdef __m68k__
+extern void koyorid_trap_entry(void);
+__asm__(
+    ".text\n\t"
+    ".even\n\t"
+    ".ascii \"KOYORID\\0\"\n\t"
+    ".globl koyorid_trap_entry\n"
+    "koyorid_trap_entry:\n\t"
+    "movem.l %d1-%d7/%a0-%a6, -(%sp)\n\t"
+    "move.l  %d2, -(%sp)\n\t"
+    "move.l  %d1, -(%sp)\n\t"
+    "move.l  %a1, -(%sp)\n\t"
+    "move.l  %d0, -(%sp)\n\t"
+    "jsr     koyorid_trap_dispatch\n\t"
+    "lea     16(%sp), %sp\n\t"
+    "movem.l (%sp)+, %d1-%d7/%a0-%a6\n\t"
+    "rte\n\t"
+);
+#endif
 
 static KoyoriDevBlock g_dev_blk;
 
@@ -1260,9 +1329,9 @@ static KoyoriDevBlock *find_resident(HumanDevHdr *nul, HumanDevHdr **prev_out) {
 #endif
 
 static void print_help(void) {
-    dos_puts("Koyori-TTS Zero Resident FM Driver for X68000 (koyorid.x v0.3)\r\n");
+    dos_puts("Koyori-TTS Zero Resident FM Driver for X68000 (koyorid.x v0.4)\r\n");
     dos_puts("Install / Manage TSR:\r\n");
-    dos_puts("  koyorid.x [-dev <name>] [-male] [-formant <pct>]  Install TSR (default: TTS)\r\n");
+    dos_puts("  koyorid.x [-dev <name>] [-trap <0-7>|-notrap] [-male] [-formant <pct>]\r\n");
     dos_puts("  koyorid.x -s                                      Show resident status\r\n");
     dos_puts("  koyorid.x -r                                      Uninstall resident driver\r\n");
     dos_puts("Speak via resident driver (client mode, zero extra resident RAM):\r\n");
@@ -1305,6 +1374,7 @@ int koyorid_entry(uint32_t mcb_addr, const uint8_t *cmdline) {
     int opt_remove = 0, opt_status = 0, opt_stop = 0;
     int opt_male = 0, opt_female = 0, opt_fmt = -1;
     int opt_nodic = 0, opt_verbose = 0, opt_dic_explicit = 0;
+    int opt_trap_no = 6; /* default TRAP #6; -1 = disabled */
     const char *dev_name = "TTS";
     const char *dic_path = "DIC.DAT";
     char text_buf[256];
@@ -1330,6 +1400,11 @@ int koyorid_entry(uint32_t mcb_addr, const uint8_t *cmdline) {
             if (v >= 50 && v <= 150) opt_fmt = v;
         } else if (strcmp(argv[i], "-dev") == 0 && i + 1 < argc) {
             dev_name = argv[++i];
+        } else if (strcmp(argv[i], "-trap") == 0 && i + 1 < argc) {
+            int t = k_atoi(argv[++i]);
+            if (t >= 0 && t <= 7) opt_trap_no = t;
+        } else if (strcmp(argv[i], "-notrap") == 0) {
+            opt_trap_no = -1;
         } else if ((strcmp(argv[i], "-dicfile") == 0 || strcmp(argv[i], "-df") == 0) && i + 1 < argc) {
             dic_path = argv[++i];
             opt_dic_explicit = 1;
@@ -1375,9 +1450,12 @@ int koyorid_entry(uint32_t mcb_addr, const uint8_t *cmdline) {
         uint32_t rbytes = res->res_bytes;
         int fmt = *res->p_fmt_pct;
         int pit = *res->p_pitch_pct;
+        int tno = (int)res->trap_no;
         _iocs_b_super(ssp);
         dos_puts("koyorid.x resident: device=["); dos_puts(dname);
-        dos_puts("] ("); dos_put_u32(rbytes); dos_puts(" bytes)\r\n  Voice: formant=");
+        dos_puts("] ("); dos_put_u32(rbytes); dos_puts(" bytes");
+        if (tno >= 0) { dos_puts(", TRAP #"); dos_put_u32((uint32_t)tno); }
+        dos_puts(")\r\n  Voice: formant=");
         dos_put_u32((uint32_t)fmt); dos_puts("%, pitch="); dos_put_u32((uint32_t)pit);
         dos_puts("% | Queued="); dos_put_u32((uint32_t)qlen);
         dos_puts(" frames | Spoken="); dos_put_u32(utts);
@@ -1392,6 +1470,12 @@ int koyorid_entry(uint32_t mcb_addr, const uint8_t *cmdline) {
             return 1;
         }
         res->p_stop_fn();
+        if (res->trap_no >= 0 && res->trap_no <= 7) {
+            volatile uint32_t *vec = (volatile uint32_t *)(0x80UL + (uint32_t)res->trap_no * 4UL);
+            if (*vec == (uint32_t)res->trap_entry) {
+                *vec = res->old_trap_vec;
+            }
+        }
         prev->next_dev = res->hdr.next_dev;
         void *psp = (void *)res->psp_addr;
         _iocs_b_super(ssp);
@@ -1490,6 +1574,11 @@ int koyorid_entry(uint32_t mcb_addr, const uint8_t *cmdline) {
     g_dev_blk.p_fmt_pct   = &g_formant_pct;
     g_dev_blk.p_pitch_pct = &g_pitch_pct;
     g_dev_blk.p_stop_fn   = koyorid_shutdown_hw;
+    g_dev_blk.trap_no     = (int8_t)opt_trap_no;
+    g_dev_blk.trap_entry  = (void *)koyorid_trap_entry;
+    if (opt_trap_no >= 0 && opt_trap_no <= 7) {
+        g_dev_blk.old_trap_vec = (uint32_t)_iocs_b_intvcs(0x20 + opt_trap_no, (void *)koyorid_trap_entry);
+    }
 
     /* Link into Human68k device chain right after NUL */
     g_dev_blk.hdr.next_dev = nul->next_dev;
@@ -1508,7 +1597,9 @@ int koyorid_entry(uint32_t mcb_addr, const uint8_t *cmdline) {
     dname[8] = '\0';
     dos_puts("koyorid.x installed: device=["); dos_puts(dname);
     dos_puts("] ("); dos_put_u32(prg_len);
-    dos_puts(" bytes, YM2151 Timer-B 10ms FM)\r\n");
+    dos_puts(" bytes, YM2151 Timer-B 10ms FM");
+    if (opt_trap_no >= 0) { dos_puts(", TRAP #"); dos_put_u32((uint32_t)opt_trap_no); }
+    dos_puts(")\r\n");
     _dos_keeppr((int)prg_len, 0);
     return 0;
 #else
