@@ -98,6 +98,8 @@ C>echo 明日は仕事納めです > TTS  (即座にプロンプトが戻り、�
 C>type speech.txt > TTS          (複数行テキストを連続読み上げ)
 C>koyorid.x 午前十時、彼女は新宿のジャズ喫茶にいた。  (CLI 直接発話・DIC.DAT 自動適用)
 C>koyorid.x -dicfile DIC_MEGA.DAT -v 午前十時、彼女は新宿のジャズ喫茶にいた。
+C>koyorid.x -p -dicfile DIC_MEGA.DAT 午前十時、彼女は新宿のジャズ喫茶にいた。   (発話せず辞書変換テキストのみ出力)
+C>koyorid.x -g2p -dicfile DIC_MEGA.DAT 午前十時、彼女は新宿のジャズ喫茶にいた。 (発話せず最終かな+^のみ出力)
 C>koyorid.x -male 明日は仕事納めです   (男性声へ切替えて発話)
 C>koyorid.x -female              (女性声へ戻す)
 C>koyorid.x -stop                (再生中の発話を即時停止)
@@ -114,14 +116,18 @@ C>koyorid.x -r                   (常駐解除・メモリ解放)
 | `-male` / `-female` | 声質切替（常駐時は初期値、常駐済みなら即時に声質変更。`-male` はフォルマント 80% / ピッチ 55%） |
 | `-formant <pct>` | フォルマント倍率を指定（`-fmt` も可、`50`〜`150`、既定 `100`） |
 | `-stop` | 再生中・キュー内の発話を即時停止（常駐済みクライアント実行時） |
-| `-dicfile <path>` | CLI 直接発話時にクライアント側で適用する外部辞書を指定（`-df` も可、既定 `DIC.DAT`。常駐 RAM 増加 0 B） |
-| `-nodic` | CLI 直接発話時の外部辞書適用を無効化（常駐側の `awa-g2p` のみ使用） |
+| `-dicfile <path>` | CLI 直接発話時・`-p`/`-g2p` 時にクライアント側で適用する外部辞書を指定（`-df` も可、既定 `DIC.DAT`。常駐 RAM 増加 0 B） |
+| `-nodic` | 外部辞書適用を無効化（内蔵 `awa-g2p` のみ使用） |
+| `-p` | 発話せず、`SPEAK` に渡す辞書変換済み Shift-JIS テキストを標準出力へ出力（`-print` / `-dryrun` も可、未常駐でも動作） |
+| `-g2p` | 発話せず、さらに `awa-g2p` で展開した最終ひらがな＋`^` アクセント文字列を標準出力へ出力（未常駐でも動作） |
 | `-v` | CLI 直接発話時に辞書変換後の送信テキストを表示 |
 | `-s` | 常駐状態・声質・キュー残フレーム数・発話数・Timer-B 割り込み回数を表示 |
 | `-r` | 常駐ドライバを停止し、デバイスチェーンと `TRAP` ベクタを復元してメモリを解放（`-u` も可） |
 
-#### 外部アプリ向け `TRAP` API（`src/koyorid_api.h`）
-常駐中の `koyorid.x` は既定で **`TRAP #6`**（ハンドラ直前 `-8` バイトにシグネチャ `"KOYORID\0"`）を公開します。C アプリからはシングルヘッダ [src/koyorid_api.h](src/koyorid_api.h) を `#include` するだけで利用できます（サンプル：[examples/koyorid_demo.c](examples/koyorid_demo.c)）。
+#### 外部アプリ向け `TRAP` API（`src/koyorid_api.h` / `examples/koyorid_demo.s`）
+常駐中の `koyorid.x` は既定で **`TRAP #6`**（ハンドラ直前 `-8` バイトにシグネチャ `"KOYORID\0"`）を公開します。
+- **C 言語**：シングルヘッダ [src/koyorid_api.h](src/koyorid_api.h) を `#include` するだけで利用可能（サンプル：[examples/koyorid_demo.c](examples/koyorid_demo.c)）
+- **MC68000 アセンブラ（`AS.X` / `HAS.X`）**：外部マクロファイル不要で単体アセンブル可能なフルアセンブラサンプル [examples/koyorid_demo.s](examples/koyorid_demo.s) を同梱（`HAS.X koyorid_demo.s` → `HLK.X koyorid_demo.o`）
 
 | `d0.w` | 機能 | 引数 / 戻り値（`d0.l`、`d1-d7/a0-a6` 保存） |
 |---|---|---|

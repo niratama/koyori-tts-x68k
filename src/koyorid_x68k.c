@@ -1328,6 +1328,32 @@ static KoyoriDevBlock *find_resident(HumanDevHdr *nul, HumanDevHdr **prev_out) {
 }
 #endif
 
+static void dos_put_koyori_utf8_as_sjis(const char *s) {
+    char out[384];
+    int pos = 0;
+    const uint8_t *p = (const uint8_t *)s;
+    while (*p && pos < (int)sizeof(out) - 3) {
+        if (*p < 0x80) {
+            out[pos++] = (char)*p++;
+        } else if ((p[0] & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+            uint16_t u = (uint16_t)(((uint16_t)(p[0] & 15) << 12) |
+                                    ((uint16_t)(p[1] & 63) << 6) |
+                                    (p[2] & 63));
+            if (u >= 0x3041 && u <= 0x3093) {
+                out[pos++] = (char)0x82;
+                out[pos++] = (char)(0x9F + (u - 0x3041));
+            } else {
+                out[pos++] = '?';
+            }
+            p += 3;
+        } else {
+            out[pos++] = (char)*p++;
+        }
+    }
+    out[pos] = '\0';
+    dos_puts(out);
+}
+
 static void print_help(void) {
     dos_puts("Koyori-TTS Zero Resident FM Driver for X68000 (koyorid.x v0.4)\r\n");
     dos_puts("Install / Manage TSR:\r\n");
@@ -1337,6 +1363,9 @@ static void print_help(void) {
     dos_puts("Speak via resident driver (client mode, zero extra resident RAM):\r\n");
     dos_puts("  koyorid.x [-dicfile <path>] [-nodic] [-v] <text>  Speak with optional DIC.DAT\r\n");
     dos_puts("  koyorid.x -male | -female | -formant <pct> | -stop\r\n");
+    dos_puts("Convert / Print text for SPEAK without speaking (works even if not resident):\r\n");
+    dos_puts("  koyorid.x -p [-dicfile <path>] [-nodic] <text>    Print DIC-converted SJIS\r\n");
+    dos_puts("  koyorid.x -g2p [-dicfile <path>] [-nodic] <text>  Print final kana+accent (^)\r\n");
     dos_puts("Direct device redirection:\r\n");
     dos_puts("  echo konnichiha, koyori desu > TTS\r\n");
     dos_puts("  echo @male > TTS   /   echo @female > TTS   /   echo @stop > TTS\r\n");
@@ -1374,6 +1403,7 @@ int koyorid_entry(uint32_t mcb_addr, const uint8_t *cmdline) {
     int opt_remove = 0, opt_status = 0, opt_stop = 0;
     int opt_male = 0, opt_female = 0, opt_fmt = -1;
     int opt_nodic = 0, opt_verbose = 0, opt_dic_explicit = 0;
+    int opt_print = 0, opt_g2p = 0;
     int opt_trap_no = 6; /* default TRAP #6; -1 = disabled */
     const char *dev_name = "TTS";
     const char *dic_path = "DIC.DAT";
@@ -1391,6 +1421,11 @@ int koyorid_entry(uint32_t mcb_addr, const uint8_t *cmdline) {
             opt_status = 1;
         } else if (strcmp(argv[i], "-stop") == 0) {
             opt_stop = 1;
+        } else if (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "-print") == 0 || strcmp(argv[i], "-dryrun") == 0) {
+            opt_print = 1;
+        } else if (strcmp(argv[i], "-g2p") == 0) {
+            opt_print = 1;
+            opt_g2p = 1;
         } else if (strcmp(argv[i], "-male") == 0) {
             opt_male = 1; opt_female = 0;
         } else if (strcmp(argv[i], "-female") == 0) {
@@ -1425,6 +1460,36 @@ int koyorid_entry(uint32_t mcb_addr, const uint8_t *cmdline) {
     text_buf[text_len] = '\0';
 
 #ifdef __m68k__
+    /* Print-only conversion mode (-p / -g2p): works even without resident driver */
+    if (opt_print) {
+        if (text_len == 0) {
+            dos_puts("Usage: koyorid.x -p|-g2p [-dicfile <path>] [-nodic] <text>\r\n");
+            return 1;
+        }
+        char dic_out[384];
+        const char *res_text = text_buf;
+        if (!opt_nodic) {
+            DosFastDic *dic = kdic_open(dic_path);
+            if (dic) {
+                int rep = kdic_preprocess_sjis(dic, text_buf, dic_out, (int)sizeof(dic_out));
+                kdic_close(dic);
+                if (rep > 0) res_text = dic_out;
+            } else if (opt_dic_explicit) {
+                dos_puts("Warning: could not open dictionary: ");
+                dos_puts(dic_path); dos_puts("\r\n");
+            }
+        }
+        if (opt_g2p) {
+            char g2p_utf8[384];
+            g2p_to_koyori_utf8(res_text, g2p_utf8, (int)sizeof(g2p_utf8), 1);
+            dos_put_koyori_utf8_as_sjis(g2p_utf8);
+        } else {
+            dos_puts(res_text);
+        }
+        dos_puts("\r\n");
+        return 0;
+    }
+
     int ssp = _iocs_b_super(0);
     HumanDevHdr *nul = find_nul_device();
     if (!nul) {
