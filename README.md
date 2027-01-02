@@ -88,6 +88,59 @@ C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 
 ---
 
+## 常駐キャラクタデバイスドライバ（`koyorid.x`）
+
+`koyorid.x` は、Human68k の常駐キャラクタデバイス（既定デバイス名 `TTS`）として動作する **YM2151 Timer-B（10 ms 割り込み）駆動のバックグラウンド FM 音声合成ドライバ** です（ゼロ-libc / 常駐約 89 KB）。リダイレクトや `COPY` / `TYPE`、または CLI 引数でテキストを流すだけでプロンプトが即座に戻り、裏で YM2151 が発話します。
+
+```text
+C>koyorid.x                      (TTS デバイスとして常駐)
+C>echo 明日は仕事納めです > TTS  (即座にプロンプトが戻り、裏で発話)
+C>type speech.txt > TTS          (複数行テキストを連続読み上げ)
+C>koyorid.x 午前十時、彼女は新宿のジャズ喫茶にいた。  (CLI 直接発話・DIC.DAT 自動適用)
+C>koyorid.x -dicfile DIC_MEGA.DAT -v 午前十時、彼女は新宿のジャズ喫茶にいた。
+C>koyorid.x -p -dicfile DIC_MEGA.DAT 午前十時、彼女は新宿のジャズ喫茶にいた。   (発話せず辞書変換テキストのみ出力)
+C>koyorid.x -g2p -dicfile DIC_MEGA.DAT 午前十時、彼女は新宿のジャズ喫茶にいた。 (発話せず最終かな+^のみ出力)
+C>koyorid.x -male 明日は仕事納めです   (男性声へ切替えて発話)
+C>koyorid.x -female              (女性声へ戻す)
+C>koyorid.x -stop                (再生中の発話を即時停止)
+C>echo @male > TTS               (リダイレクトからのインライン制御も可: @male/@female/@fmt/@stop)
+C>koyorid.x -s                   (常駐状態・キュー残量・Timer-B 動作確認)
+C>koyorid.x -r                   (常駐解除・メモリ解放)
+```
+
+| オプション | 説明 |
+|---|---|
+| `-dev <name>` | 登録するキャラクタデバイス名を変更（最大 8 文字、既定 `TTS`。例：`-dev KOYORI`） |
+| `-trap <0-7>` | 外部アプリ向け `TRAP` API の番号を変更（既定 `TRAP #6`、`ZMUSIC=#3`/`MXDRV=#4`/`PCM8=#2` と非競合） |
+| `-notrap` | `TRAP` API の登録を無効化（キャラクタデバイスのみ常駐） |
+| `-male` / `-female` | 声質切替（常駐時は初期値、常駐済みなら即時に声質変更。`-male` はフォルマント 80% / ピッチ 55%） |
+| `-formant <pct>` | フォルマント倍率を指定（`-fmt` も可、`50`〜`150`、既定 `100`） |
+| `-stop` | 再生中・キュー内の発話を即時停止（常駐済みクライアント実行時） |
+| `-dicfile <path>` | CLI 直接発話時・`-p`/`-g2p` 時にクライアント側で適用する外部辞書を指定（`-df` も可、既定 `DIC.DAT`。常駐 RAM 増加 0 B） |
+| `-nodic` | 外部辞書適用を無効化（内蔵 `awa-g2p` のみ使用） |
+| `-p` | 発話せず、`SPEAK` に渡す辞書変換済み Shift-JIS テキストを標準出力へ出力（`-print` / `-dryrun` も可、未常駐でも動作） |
+| `-g2p` | 発話せず、さらに `awa-g2p` で展開した最終ひらがな＋`^` アクセント文字列を標準出力へ出力（未常駐でも動作） |
+| `-v` | CLI 直接発話時に辞書変換後の送信テキストを表示 |
+| `-s` | 常駐状態・声質・キュー残フレーム数・発話数・Timer-B 割り込み回数を表示 |
+| `-r` | 常駐ドライバを停止し、デバイスチェーンと `TRAP` ベクタを復元してメモリを解放（`-u` も可） |
+
+#### 外部アプリ向け `TRAP` API（`src/koyorid_api.h` / `examples/koyorid_demo.s`）
+常駐中の `koyorid.x` は既定で **`TRAP #6`**（ハンドラ直前 `-8` バイトにシグネチャ `"KOYORID\0"`）を公開します。
+- **C 言語**：シングルヘッダ [src/koyorid_api.h](src/koyorid_api.h) を `#include` するだけで利用可能（サンプル：[examples/koyorid_demo.c](examples/koyorid_demo.c)）
+- **MC68000 アセンブラ（`AS.X` / `HAS.X`）**：外部マクロファイル不要で単体アセンブル可能なフルアセンブラサンプル [examples/koyorid_demo.s](examples/koyorid_demo.s) を同梱（`HAS.X koyorid_demo.s` → `HLK.X koyorid_demo.o`）
+
+| `d0.w` | 機能 | 引数 / 戻り値（`d0.l`、`d1-d7/a0-a6` 保存） |
+|---|---|---|
+| `0x00` | `VERSION` | API バージョン（`0x00000100` = v1.0） |
+| `0x01` | `SPEAK` | `a1` = NUL 終端テキスト（Shift-JIS/UTF-8/Romaji）→ キュー残フレーム数（10 ms 単位） |
+| `0x02` | `STOP` | 発話即時停止＆キュークリア → `0` |
+| `0x03` | `STATUS` | キュー残フレーム数（`0` = アイドル、`>0` = 発話中） |
+| `0x04` | `SET_VOICE` | `d1` = フォルマント%（`50..150`, `0`=維持, `-1`=男性, `-2`=女性）, `d2` = ピッチ%（`40..150`, `0`=維持）→ `(fmt<<16)\|pitch` |
+| `0x05` | `GET_UTTS` | 累計発話数 |
+| `0x06` | `GET_VOICE` | 現在の `(formant_pct << 16) \| pitch_pct` |
+
+---
+
 ## 歌唱スコアファイル（`-singfile`）文法リファレンス
 
 テキストファイル（最大 16 KB、Shift-JIS / UTF-8 / ASCII 対応）に空白または改行区切りで音符やコマンドを記述します。
@@ -184,6 +237,7 @@ C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 
 ```powershell
 .\build_x68k.ps1
+.\build_koyorid.ps1
 ```
 
 ---
