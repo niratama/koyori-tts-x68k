@@ -297,15 +297,15 @@ static void z_sing_tick_10ms(const uint8_t *a, const uint8_t *b, uint8_t mix,
         f_hz[3] = ((fa[3] * w_a + fb[3] * w_b + 64) >> 7) * 25;
         f_tl[3] = (fa[7] * w_a + fb[7] * w_b + 64) >> 7;
 
-        /* Subtle high-register formant lift (+1..4%) for open high notes */
-        int fmt_scale = z_fm_formant_pct;
+        /* Subtle high-register formant lift (+0.8..3.9%) with zero 32-bit DIVS */
+        if (z_fm_formant_pct != 100) {
+            int fmt_q8 = (z_fm_formant_pct * 256 + 50) / 100;
+            for (k = 0; k < 4; k++) f_hz[k] = (f_hz[k] * fmt_q8) >> 8;
+        }
         if (f0_hz > 350) {
             int lift = (f0_hz - 350) >> 5;
-            if (lift > 4) lift = 4;
-            fmt_scale += lift;
-        }
-        if (fmt_scale != 100) {
-            for (k = 0; k < 4; k++) f_hz[k] = (f_hz[k] * fmt_scale) / 100;
+            if (lift > 5) lift = 5;
+            for (k = 0; k < 4; k++) f_hz[k] += (f_hz[k] * lift) >> 7;
         }
 
         int vg = v_sum * 3;
@@ -785,7 +785,7 @@ static int z_kar_count_upcoming_notes(const char * const *lines, int cur_li, con
 /* Peek next musical event (note or rest) for consonant preroll & phrase-end breath detection.
  * Returns: 1 if next event is a note (with optional c_leaf_out/c_ticks_out/midi_out), 0 if rest/end. */
 static int z_sing_peek_next_event(const char * const *lines, int cur_li, const char *cur_p,
-                                  int bpm, int transpose,
+                                  int transpose,
                                   const uint8_t **c_leaf_out, int *c_ticks_out, int *midi_out) {
     if (c_leaf_out) *c_leaf_out = NULL;
     if (c_ticks_out) *c_ticks_out = 0;
@@ -837,12 +837,9 @@ static int z_sing_peek_next_event(const char * const *lines, int cur_li, const c
                 uint8_t c_ph = 0, v_ph = 0;
                 if (z_sing_syllable_phones(tok, &c_ph, &v_ph) > 0 && c_ph) {
                     const uint8_t *cl = z_select_leaf(4, c_ph, v_ph);
-                    int dummy_rem = 0;
-                    int nticks = z_sing_parse_len_acc(c2 + 1, bpm, &dummy_rem);
                     int ct = (cl[0] + 2) / 5;
                     if (ct < 4) ct = 4;
                     if (ct > 7) ct = 7;
-                    if (ct > (nticks * 2) / 5) ct = (nticks * 2) / 5;
                     if (c_leaf_out) *c_leaf_out = cl;
                     if (c_ticks_out) *c_ticks_out = ct;
                 }
@@ -1119,7 +1116,7 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
 
             const uint8_t *next_cl = NULL;
             int next_ct = 0, next_midi = 0;
-            int next_is_note = z_sing_peek_next_event(lines, li, p, bpm, transpose, &next_cl, &next_ct, &next_midi);
+            int next_is_note = z_sing_peek_next_event(lines, li, p, transpose, &next_cl, &next_ct, &next_midi);
             int pre = (next_is_note && next_cl && next_ct >= 4 && ticks >= 8) ? (next_ct - 2) : 0;
             if (pre > 3) pre = 3;
             int silent_ticks = ticks - pre;
@@ -1236,7 +1233,7 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
         /* Peek next note for consonant preroll & phrase-tail airy release */
         const uint8_t *next_cl = NULL;
         int next_ct = 0, next_midi = 0;
-        int next_is_note = z_sing_peek_next_event(lines, li, p, bpm, transpose, &next_cl, &next_ct, &next_midi);
+        int next_is_note = z_sing_peek_next_event(lines, li, p, transpose, &next_cl, &next_ct, &next_midi);
 
         /* 2. Sustained vowel body with portamento, vibrato, jitter, tail breath, and preroll */
         int v_ticks = ticks - c_rem;
