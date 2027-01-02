@@ -39,7 +39,7 @@
 
 ## X68000 (Human68k) での使い方
 
-ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.15.1.x`・`bin/koyorid_1.14.0.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT` ＋ サンプル曲 `songs/`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases)（`DIC_LARGE.DAT`・`DIC_MEGA.DAT` 含む）から入手できます。
+ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.15.2.x`・`bin/koyorid_1.14.0.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT` ＋ サンプル曲 `songs/`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases)（`DIC_LARGE.DAT`・`DIC_MEGA.DAT` 含む）から入手できます。
 
 ```text
 C>koyori68k.x -help
@@ -62,7 +62,7 @@ C>koyori68k.x -raw "konnichiwa, koyori ze^ro desu."
 | `-zero` | **Koyori-TTS Zero エンジン**を使用（**デフォルト**、`-z` も可、0-NN 決定木・10 MHz `-7k` / 16 MHz `-15k` でリアルタイム！） |
 | `-fm` | **YM2151 (OPM) 純 FM 音源リアルタイム音声合成モード**（`-opm` も可、ADPCM 不使用・7ch 駆動・10 MHz で CPU 負荷 5% 未満！） |
 | `-sing [arg]` | **YM2151 リアルタイム歌唱モード**（`sakura` / `chocho` 内蔵デモ、または `"t100 sa:a4:4 ku:a4:4 ra:b4:2"` 形式のスコア直接指定。Ch 6 で FM 伴奏同時演奏！） |
-| `-singfile <path>` | スコアテキストファイルからリアルタイム歌唱（`-sf` も可、最大 16 KB、`songs/sakura.txt`, `songs/chocho.txt`, `songs/hotaru.txt` 同梱） |
+| `-singfile <path>` | スコアテキストファイルからリアルタイム歌唱（`-sf` も可、最大 16 KB、`songs/sakura.txt`, `songs/chocho.txt`, `songs/hotaru.txt`, `songs/saints.txt` 同梱） |
 | `-male` | 男性声プリセット（フォルマント 80%＋胸声 F0 ブースト、`-fm` 読み上げ時はピッチ 55%） |
 | `-formant <pct>` | フォルマント周波数倍率（`-fmt` も可、`50`〜`150`、既定 `100`。`80`＝男性、`120`＝高め/子ども声） |
 | `-bgm <path>` | `-sing` / `-singfile` 中に生 OKI ADPCM 伴奏ファイルを DMA 同時再生（デフォルト 15.625 kHz、`-7k` で 7.8125 kHz、Ch 6 は自動ミュート） |
@@ -149,7 +149,7 @@ C>koyorid.x -r                   (常駐解除・メモリ解放)
 - **音符**：`<音節>:<音名><オクターブ>:<音長>[!][@<伴奏>]`
   - **音節**：ローマ字（`sa`, `ku`, `ra`, `cho`, `nn`=`ん` 等）または Shift-JIS / UTF-8 ひらがな。`-` を指定すると直前の母音を途切れさせず音程だけ変える **スラー／タイ** になります。
   - **音名**：`c` `d` `e` `f` `g` `a` `b` ＋ 臨時記号 `#`/`+`（シャープ）・`b`/`-`（フラット）＋ オクターブ `2`〜`6`（例：`a4`, `f#4`, `bb4`, `eb5`）
-  - **音長**：`1`（全音符）, `2`（2分）, `4`（4分）, `8`（8分）, `16`（16分）, `32`（32分）、末尾 `.` で付点（例：`4.`, `8.`, `2.`）。さらに **`=<cs>`** で 10 ms 単位の直接音長指定も可能（例：`=12`＝120 ms、`=8`＝80 ms、最小 10 ms。早口曲や精密同期に有効）
+  - **音長**：`1`（全音符）, `2`（2分）, `4`（4分）, `8`（8分）, `16`（16分）, `32`（32分）、末尾 `.` で付点（例：`4.`, `8.`, `2.`）、末尾 **`t`** で**三連符**（例：`8t`＝8分三連符・`12`と同等、`4t`＝4分三連符・`6`と同等、`16t`＝16分三連符・`24`と同等、端数繰り越しでドリフトゼロ）。さらに **`=<cs>`** で 10 ms 単位の直接音長指定も可能（例：`=12`＝120 ms、`=8`＝80 ms、最小 10 ms。早口曲や精密同期に有効）
   - **促音・スタッカート（`!`）**：音長直後に `!` を付けると末尾 20 ms を切って歯切れを強調（例：`ze:g4:8!`）
 - **休符**：`r:<音長>[@<伴奏>]`（例：`r:4`, `r:8`, `r:2@bb3M` — 休符中も Ch 6 伴奏コードを鳴らせます）
 - **Ch 6 伴奏（`@<音名>[コード種]`）**：

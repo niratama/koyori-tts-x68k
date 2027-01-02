@@ -1,0 +1,23 @@
+# 聖者の行進 (Triplet & Swing Demo) - Koyori-TTS Zero YM2151 Singing
+t116
+female
+v2
+breath on
+f
+! 聖者の行進 (三連符＆スウィング デモ)
+! Traditional (Public Domain) / YM2151 Ch6 Jazz Chords
+
+> せいじゃが まちにくる
+r:4 se:c4:4 i:e4:4 ja:f4:4 ga:g4:1@c3M r:4 ma:c4:4 chi:e4:4 ni:f4:4 ku:g4:2@c3M ru:g4:2@c3M
+
+> せいじゃが まちに やってくる
+r:4 se:c4:4 i:e4:4 ja:f4:4 ga:g4:2@c3M ma:e4:2@c3M chi:c4:2@c3M ni:e4:2@c3M ya:d4:8! te:d4:8 ku:d4:4 ru:d4:2.@g37
+
+> わたしも いっしょに あるきたい
+r:4 wa:e4:4t ta:e4:8t shi:d4:4 mo:c4:4@c37 i:c4:2@c37! sho:e4:2@c37 ni:g4:4@f3M a:g4:4@f3M ru:g4:4@f3M ki:f4:4@f3M ta:f4:4@f3M i:f4:2@f3M
+
+> ららら ららら ららら（8分三連符）
+r:4 ra:f4:8t ra:g4:8t ra:a4:8t@f3M ra:g4:8t ra:f4:8t ra:e4:8t@c3M ra:d4:8t ra:e4:8t ra:f4:8t@g37
+
+> せいじゃが まちに やってくる！
+se:e4:4@c3M i:f4:4 ja:g4:2@c3M ga:e4:2@c3M ma:c4:4@g37 chi:c4:4 ni:d4:4@g37 ya:d4:8! te:d4:8 ku:c4:4@c3M ru:c4:2.@c3M

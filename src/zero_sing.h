@@ -397,7 +397,7 @@ static int z_sing_parse_midi(const char *s, const char **end_out) {
     return (oct + 1) * 12 + semi;
 }
 
-/* Parse note length like "4", "8", "16", "32", "4.", or exact 10ms ticks "=12" (=120ms) */
+/* Parse note length like "4", "8", "16", "32", "4.", "8t" (triplet), or exact 10ms ticks "=12" */
 static int z_sing_parse_len_acc(const char *s, int bpm, int *rem_io) {
     if (*s == '=') {
         int cs = 0;
@@ -409,9 +409,16 @@ static int z_sing_parse_len_acc(const char *s, int bpm, int *rem_io) {
     int denom = 0;
     while (*s >= '0' && *s <= '9') { denom = denom * 10 + (*s - '0'); s++; }
     if (denom <= 0) denom = 4;
-    int dot = (*s == '.') ? 1 : 0;
-    /* Exact 10ms ticks = 24000 / (bpm * denom) * (dot ? 3/2 : 1) using base denominator 24000 -> common scale */
-    int q = (24000 * (dot ? 3 : 2)) / (denom * 2); /* ticks * bpm */
+    int dot = 0, triplet = 0;
+    while (*s == '.' || *s == 't' || *s == 'T') {
+        if (*s == '.') dot = 1;
+        else triplet = 1;
+        s++;
+    }
+    /* Exact 10ms ticks = 24000 / (bpm * denom) * (dot ? 3/2 : 1) * (triplet ? 2/3 : 1) */
+    int mul = (dot ? 3 : 2) * (triplet ? 2 : 3);
+    int div = denom * 6;
+    int q = (24000 * mul) / div; /* ticks * bpm */
     int num = q + *rem_io;
     int ticks = num / bpm;
     *rem_io = num % bpm;
