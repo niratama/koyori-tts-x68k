@@ -73,6 +73,12 @@ static int k_atoi(const char *s) {
     return v;
 }
 
+static int k_strlen(const char *s) {
+    int n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
 static void dos_puts(const char *s) {
 #ifdef __m68k__
     _dos_print(s);
@@ -947,7 +953,278 @@ static void koyorid_shutdown_hw(void) {
 static KoyoriDevBlock g_dev_blk;
 
 /* ==========================================================================
- * 5. Human68k NUL Device Chain Scan / Install / Uninstall / CLI
+ * 5. Client-Side On-Disk DIC.DAT Reader (Human68k DOS I/O, Zero Resident RAM)
+ * ========================================================================== */
+#ifdef __m68k__
+#define KDIC_CACHE_SZ 1024
+
+typedef struct {
+    int      fd;
+    uint32_t n_words;
+    uint32_t n_kanji;
+    uint32_t off_word_offs;
+    uint32_t off_word_pool;
+    uint32_t off_kanji_ent;
+    uint32_t off_kanji_pool;
+    uint32_t file_sz;
+    uint32_t first_idx[257];
+    uint8_t  cbuf[2][KDIC_CACHE_SZ];
+    uint32_t cbase[2];
+    uint32_t clen[2];
+} DosFastDic;
+
+static inline uint16_t kdic_be16(const uint8_t *p) { return *(const uint16_t *)p; }
+static inline uint32_t kdic_be32(const uint8_t *p) { return *(const uint32_t *)p; }
+
+static int kdic_read_cached(DosFastDic *d, int slot, uint32_t off, uint8_t *dst, uint32_t len) {
+    if (off + len > d->file_sz) return 0;
+    if (off >= d->cbase[slot] && (off + len) <= (d->cbase[slot] + d->clen[slot])) {
+        memcpy(dst, d->cbuf[slot] + (off - d->cbase[slot]), (size_t)len);
+        return 1;
+    }
+    uint32_t base = off & ~511UL;
+    if ((off + len) > (base + KDIC_CACHE_SZ)) base = off;
+    uint32_t to_read = d->file_sz - base;
+    if (to_read > KDIC_CACHE_SZ) to_read = KDIC_CACHE_SZ;
+    if (_dos_seek(d->fd, (int)base, 0) < 0) return 0;
+    int got = _dos_read(d->fd, (char *)d->cbuf[slot], (int)to_read);
+    if (got <= 0) return 0;
+    d->cbase[slot] = base;
+    d->clen[slot]  = (uint32_t)got;
+    if ((off - base) + len > (uint32_t)got) return 0;
+    memcpy(dst, d->cbuf[slot] + (off - base), (size_t)len);
+    return 1;
+}
+
+static DosFastDic *kdic_open(const char *path) {
+    int fd = _dos_open(path, 0);
+    if (fd < 0) return NULL;
+    long sz = _dos_seek(fd, 0, 2);
+    if (sz < 20 + 257 * 4 || _dos_seek(fd, 0, 0) < 0) {
+        _dos_close(fd);
+        return NULL;
+    }
+    uint8_t hdr[20];
+    if (_dos_read(fd, (char *)hdr, 20) != 20 || memcmp(hdr, "KDIC", 4) != 0) {
+        _dos_close(fd);
+        return NULL;
+    }
+    void *mem = _dos_malloc((int)sizeof(DosFastDic));
+    if ((uint32_t)mem >= 0x81000000UL) {
+        _dos_close(fd);
+        return NULL;
+    }
+    DosFastDic *d = (DosFastDic *)mem;
+    if (_dos_read(fd, (char *)d->first_idx, 257 * 4) != 257 * 4) {
+        _dos_mfree(d);
+        _dos_close(fd);
+        return NULL;
+    }
+    uint32_t n_words  = kdic_be32(hdr + 4);
+    uint32_t n_kanji  = kdic_be32(hdr + 8);
+    uint32_t wpool_sz = kdic_be32(hdr + 12);
+    uint32_t kpool_sz = kdic_be32(hdr + 16);
+    uint32_t off = 20 + 257 * 4;
+    d->off_word_offs  = off; off += n_words * 4;
+    d->off_word_pool  = off; off += wpool_sz;
+    d->off_kanji_ent  = off; off += n_kanji * 4;
+    d->off_kanji_pool = off; off += kpool_sz;
+    if ((long)off > sz) {
+        _dos_mfree(d);
+        _dos_close(fd);
+        return NULL;
+    }
+    d->fd      = fd;
+    d->n_words = n_words;
+    d->n_kanji = n_kanji;
+    d->file_sz = (uint32_t)sz;
+    d->cbase[0] = d->cbase[1] = 0;
+    d->clen[0]  = d->clen[1]  = 0;
+    return d;
+}
+
+static void kdic_close(DosFastDic *d) {
+    if (!d) return;
+    _dos_close(d->fd);
+    _dos_mfree(d);
+}
+
+static int kdic_find_word(DosFastDic *d, const uint8_t *s, int slen, uint8_t *rd_out) {
+    uint8_t b0 = s[0];
+    int32_t lo = (int32_t)d->first_idx[b0];
+    int32_t hi = (int32_t)d->first_idx[b0 + 1] - 1;
+    uint8_t obuf[4], rec[48];
+    while (lo <= hi) {
+        int32_t mid = (lo + hi) >> 1;
+        if (!kdic_read_cached(d, 0, d->off_word_offs + (uint32_t)mid * 4, obuf, 4)) return 0;
+        uint32_t pool_abs = d->off_word_pool + kdic_be32(obuf);
+        uint32_t avail = d->file_sz - pool_abs;
+        uint32_t rlen = avail < 46 ? avail : 46;
+        if (!kdic_read_cached(d, 1, pool_abs, rec, rlen)) return 0;
+        int klen = rec[0];
+        int m = klen < slen ? klen : slen;
+        int c = memcmp(rec + 1, s, (size_t)m);
+        if (c == 0) c = klen - slen;
+        if (c == 0) {
+            int rdlen = rec[1 + klen];
+            if (1 + klen + 1 + rdlen <= (int)rlen) {
+                memcpy(rd_out, rec + 1 + klen, (size_t)(1 + rdlen));
+                return 1;
+            }
+            return 0;
+        }
+        if (c < 0) lo = mid + 1;
+        else       hi = mid - 1;
+    }
+    return 0;
+}
+
+static int kdic_find_kanji(DosFastDic *d, uint16_t sjis, uint8_t *rd_out) {
+    int32_t lo = 0, hi = (int32_t)d->n_kanji - 1;
+    uint8_t ent[4], krec[32];
+    while (lo <= hi) {
+        int32_t mid = (lo + hi) >> 1;
+        if (!kdic_read_cached(d, 0, d->off_kanji_ent + (uint32_t)mid * 4, ent, 4)) return 0;
+        uint16_t key = kdic_be16(ent);
+        if (key == sjis) {
+            uint32_t pool_abs = d->off_kanji_pool + kdic_be16(ent + 2);
+            uint32_t avail = d->file_sz - pool_abs;
+            uint32_t rlen = avail < 32 ? avail : 32;
+            if (!kdic_read_cached(d, 1, pool_abs, krec, rlen)) return 0;
+            int rdlen = krec[0];
+            if (1 + rdlen <= (int)rlen) {
+                memcpy(rd_out, krec, (size_t)(1 + rdlen));
+                return 1;
+            }
+            return 0;
+        }
+        if (key < sjis) lo = mid + 1;
+        else            hi = mid - 1;
+    }
+    return 0;
+}
+
+static int kdic_emit_kana_sjis(const uint8_t *rd, uint8_t *out, int pos, int max_out) {
+    int n = rd[0], i;
+    for (i = 0; i < n && pos < max_out - 3; i++) {
+        uint8_t id = rd[1 + i];
+        if (id == 91) {
+            out[pos++] = 0x81; out[pos++] = 0x5B;
+        } else if (id >= 1 && id <= 86) {
+            uint8_t idx = (uint8_t)(id - 1);
+            out[pos++] = 0x83;
+            out[pos++] = (uint8_t)(idx >= 0x3F ? (0x41 + idx) : (0x40 + idx));
+        }
+    }
+    return pos;
+}
+
+static int kdic_is_sjis_kanji(uint8_t c0, uint8_t c1) {
+    if (c1 < 0x40 || c1 == 0x7F || c1 > 0xFC) return 0;
+    return (c0 >= 0x88 && c0 <= 0x9F) || (c0 >= 0xE0 && c0 <= 0xFC);
+}
+
+static int kdic_preprocess_sjis(DosFastDic *d, const char *in, char *out, int max_out) {
+    const uint8_t *s = (const uint8_t *)in;
+    int len = k_strlen(in);
+    int i = 0, pos = 0, replaced = 0, prev_was_digit = 0;
+    uint8_t rd[36];
+
+    while (i < len && pos < max_out - 4) {
+        uint8_t c0 = s[i];
+        if (c0 < 0x80) {
+            out[pos++] = (char)c0;
+            prev_was_digit = (c0 >= '0' && c0 <= '9');
+            i++;
+            continue;
+        }
+        if ((c0 & 0xF0) == 0xE0 && i + 2 < len && (s[i + 1] & 0xC0) == 0x80 && (s[i + 2] & 0xC0) == 0x80) {
+            out[pos++] = (char)s[i++];
+            out[pos++] = (char)s[i++];
+            out[pos++] = (char)s[i++];
+            prev_was_digit = 0;
+            continue;
+        }
+        if (i + 1 >= len) break;
+        uint8_t c1 = s[i + 1];
+
+        if (kdic_is_sjis_kanji(c0, c1) && prev_was_digit) {
+            static const struct { uint16_t sjis; uint8_t rd[4]; } COUNTERS[] = {
+                { 0x944E, {2, 45, 83} },     /* 年 */
+                { 0x8C8E, {2, 12, 36} },     /* 月 */
+                { 0x93FA, {2, 43, 33} },     /* 日 */
+                { 0x8E9E, {1, 24} },         /* 時 */
+                { 0x95AA, {2, 53, 83} },     /* 分 */
+                { 0x9562, {3, 51, 71, 6} },  /* 秒 */
+                { 0x897E, {2, 8, 83} },      /* 円 */
+                { 0x906C, {2, 43, 83} },     /* 人 */
+                { 0x89F1, {2, 11, 4} },      /* 回 */
+                { 0x8CC2, {1, 19} },         /* 個 */
+                { 0x9687, {2, 62, 4} },      /* 枚 */
+                { 0x967B, {2, 59, 83} },     /* 本 */
+                { 0x8DCE, {2, 21, 4} },      /* 歳 */
+                { 0x94D4, {2, 48, 83} },     /* 番 */
+            };
+            uint16_t code = (uint16_t)(((uint16_t)c0 << 8) | c1);
+            int ci;
+            for (ci = 0; ci < (int)(sizeof(COUNTERS) / sizeof(COUNTERS[0])); ci++) {
+                if (COUNTERS[ci].sjis == code) {
+                    pos = kdic_emit_kana_sjis(COUNTERS[ci].rd, (uint8_t *)out, pos, max_out);
+                    i += 2; replaced++; prev_was_digit = 0;
+                    break;
+                }
+            }
+            if (ci < (int)(sizeof(COUNTERS) / sizeof(COUNTERS[0]))) continue;
+        }
+
+        if (kdic_is_sjis_kanji(c0, c1) && !prev_was_digit) {
+            int lens[6], nl = 0, p = i;
+            while (p < len && (p - i) < 12 && nl < 6) {
+                uint8_t b = s[p];
+                p += (b < 0x80 || (b >= 0xA1 && b <= 0xDF)) ? 1 : 2;
+                if (p <= len && (p - i) >= 4) lens[nl++] = p - i;
+            }
+            int match_l = 0, li;
+            for (li = nl - 1; li >= 0; li--) {
+                if (kdic_find_word(d, s + i, lens[li], rd)) {
+                    match_l = lens[li];
+                    break;
+                }
+            }
+            if (match_l > 0) {
+                pos = kdic_emit_kana_sjis(rd, (uint8_t *)out, pos, max_out);
+                i += match_l; replaced++; prev_was_digit = 0;
+                continue;
+            }
+            uint16_t code = (uint16_t)(((uint16_t)c0 << 8) | c1);
+            if (kdic_find_kanji(d, code, rd)) {
+                pos = kdic_emit_kana_sjis(rd, (uint8_t *)out, pos, max_out);
+                i += 2; replaced++; prev_was_digit = 0;
+                continue;
+            }
+        }
+        prev_was_digit = (c0 == 0x82 && c1 >= 0x4F && c1 <= 0x58);
+        out[pos++] = (char)c0;
+        out[pos++] = (char)c1;
+        i += 2;
+    }
+    out[pos] = '\0';
+    return replaced;
+}
+
+static int dev_send_line(const char *dev_name, const char *line) {
+    int fd = _dos_open(dev_name, 1);
+    if (fd < 0) return 0;
+    int len = k_strlen(line);
+    if (len > 0) _dos_write(fd, line, len);
+    _dos_write(fd, "\r\n", 2);
+    _dos_close(fd);
+    return 1;
+}
+#endif
+
+/* ==========================================================================
+ * 6. Human68k NUL Device Chain Scan / Install / Uninstall / CLI
  * ========================================================================== */
 #ifdef __m68k__
 extern char _end[];
@@ -983,15 +1260,17 @@ static KoyoriDevBlock *find_resident(HumanDevHdr *nul, HumanDevHdr **prev_out) {
 #endif
 
 static void print_help(void) {
-    dos_puts("Koyori-TTS Zero Resident FM Driver for X68000 (koyorid.x v0.2)\r\n");
-    dos_puts("Usage:\r\n");
+    dos_puts("Koyori-TTS Zero Resident FM Driver for X68000 (koyorid.x v0.3)\r\n");
+    dos_puts("Install / Manage TSR:\r\n");
     dos_puts("  koyorid.x [-dev <name>] [-male] [-formant <pct>]  Install TSR (default: TTS)\r\n");
     dos_puts("  koyorid.x -s                                      Show resident status\r\n");
     dos_puts("  koyorid.x -r                                      Uninstall resident driver\r\n");
-    dos_puts("Examples after installing:\r\n");
+    dos_puts("Speak via resident driver (client mode, zero extra resident RAM):\r\n");
+    dos_puts("  koyorid.x [-dicfile <path>] [-nodic] [-v] <text>  Speak with optional DIC.DAT\r\n");
+    dos_puts("  koyorid.x -male | -female | -formant <pct> | -stop\r\n");
+    dos_puts("Direct device redirection:\r\n");
     dos_puts("  echo konnichiha, koyori desu > TTS\r\n");
-    dos_puts("  echo @male > TTS\r\n");
-    dos_puts("  echo @stop > TTS\r\n");
+    dos_puts("  echo @male > TTS   /   echo @female > TTS   /   echo @stop > TTS\r\n");
 }
 
 static int parse_cmdline(const uint8_t *cmdline, char *buf, int buf_sz, char **argv, int max_argv) {
@@ -1005,19 +1284,31 @@ static int parse_cmdline(const uint8_t *cmdline, char *buf, int buf_sz, char **a
     while (*p && argc < max_argv) {
         while (*p == ' ' || *p == '\t') p++;
         if (!*p) break;
-        argv[argc++] = p;
-        while (*p && *p != ' ' && *p != '\t') p++;
-        if (*p) *p++ = '\0';
+        if (*p == '"') {
+            p++;
+            argv[argc++] = p;
+            while (*p && *p != '"') p++;
+            if (*p) *p++ = '\0';
+        } else {
+            argv[argc++] = p;
+            while (*p && *p != ' ' && *p != '\t') p++;
+            if (*p) *p++ = '\0';
+        }
     }
     return argc;
 }
 
 int koyorid_entry(uint32_t mcb_addr, const uint8_t *cmdline) {
     char argbuf[256];
-    char *argv[16];
-    int argc = parse_cmdline(cmdline, argbuf, (int)sizeof(argbuf), argv, 16);
-    int opt_remove = 0, opt_status = 0;
+    char *argv[24];
+    int argc = parse_cmdline(cmdline, argbuf, (int)sizeof(argbuf), argv, 24);
+    int opt_remove = 0, opt_status = 0, opt_stop = 0;
+    int opt_male = 0, opt_female = 0, opt_fmt = -1;
+    int opt_nodic = 0, opt_verbose = 0, opt_dic_explicit = 0;
     const char *dev_name = "TTS";
+    const char *dic_path = "DIC.DAT";
+    char text_buf[256];
+    int text_len = 0;
     int i;
 
     for (i = 0; i < argc; i++) {
@@ -1028,16 +1319,35 @@ int koyorid_entry(uint32_t mcb_addr, const uint8_t *cmdline) {
             opt_remove = 1;
         } else if (strcmp(argv[i], "-s") == 0) {
             opt_status = 1;
+        } else if (strcmp(argv[i], "-stop") == 0) {
+            opt_stop = 1;
         } else if (strcmp(argv[i], "-male") == 0) {
-            g_formant_pct = 80;
-            g_pitch_pct = 55;
+            opt_male = 1; opt_female = 0;
+        } else if (strcmp(argv[i], "-female") == 0) {
+            opt_female = 1; opt_male = 0;
         } else if ((strcmp(argv[i], "-formant") == 0 || strcmp(argv[i], "-fmt") == 0) && i + 1 < argc) {
             int v = k_atoi(argv[++i]);
-            if (v >= 50 && v <= 150) g_formant_pct = v;
+            if (v >= 50 && v <= 150) opt_fmt = v;
         } else if (strcmp(argv[i], "-dev") == 0 && i + 1 < argc) {
             dev_name = argv[++i];
+        } else if ((strcmp(argv[i], "-dicfile") == 0 || strcmp(argv[i], "-df") == 0) && i + 1 < argc) {
+            dic_path = argv[++i];
+            opt_dic_explicit = 1;
+        } else if (strcmp(argv[i], "-nodic") == 0) {
+            opt_nodic = 1;
+        } else if (strcmp(argv[i], "-v") == 0) {
+            opt_verbose = 1;
+        } else {
+            int alen = k_strlen(argv[i]);
+            if (text_len > 0 && text_len < (int)sizeof(text_buf) - 2) text_buf[text_len++] = ' ';
+            if (text_len + alen >= (int)sizeof(text_buf)) alen = (int)sizeof(text_buf) - 1 - text_len;
+            if (alen > 0) {
+                memcpy(text_buf + text_len, argv[i], (size_t)alen);
+                text_len += alen;
+            }
         }
     }
+    text_buf[text_len] = '\0';
 
 #ifdef __m68k__
     int ssp = _iocs_b_super(0);
@@ -1090,11 +1400,70 @@ int koyorid_entry(uint32_t mcb_addr, const uint8_t *cmdline) {
         return 0;
     }
 
+    int want_client = (text_len > 0 || opt_stop || (res && (opt_male || opt_female || opt_fmt >= 0)));
+    if (want_client) {
+        if (!res) {
+            _iocs_b_super(ssp);
+            dos_puts("koyorid.x is not resident. Run 'koyorid.x' first to install.\r\n");
+            return 1;
+        }
+        /* Copy resident device name & trim trailing spaces for _dos_open() */
+        char dname[9];
+        memcpy(dname, res->hdr.name, 8);
+        dname[8] = '\0';
+        int dn = 8;
+        while (dn > 0 && dname[dn - 1] == ' ') dname[--dn] = '\0';
+        _iocs_b_super(ssp);
+
+        if (opt_stop)   dev_send_line(dname, "@stop");
+        if (opt_male)   dev_send_line(dname, "@male");
+        if (opt_female) dev_send_line(dname, "@female");
+        if (opt_fmt >= 50 && opt_fmt <= 150) {
+            char fcmd[16];
+            fcmd[0] = '@'; fcmd[1] = 'f'; fcmd[2] = 'm'; fcmd[3] = 't'; fcmd[4] = ' ';
+            int p = 5, v = opt_fmt;
+            if (v >= 100) { fcmd[p++] = (char)('0' + v / 100); v %= 100; fcmd[p++] = (char)('0' + v / 10); fcmd[p++] = (char)('0' + v % 10); }
+            else { fcmd[p++] = (char)('0' + v / 10); fcmd[p++] = (char)('0' + v % 10); }
+            fcmd[p] = '\0';
+            dev_send_line(dname, fcmd);
+        }
+        if (text_len > 0) {
+            char dic_out[384];
+            const char *to_send = text_buf;
+            if (!opt_nodic) {
+                DosFastDic *dic = kdic_open(dic_path);
+                if (dic) {
+                    int rep = kdic_preprocess_sjis(dic, text_buf, dic_out, (int)sizeof(dic_out));
+                    kdic_close(dic);
+                    if (rep > 0) to_send = dic_out;
+                    if (opt_verbose) {
+                        dos_puts("DIC ("); dos_puts(dic_path); dos_puts(", ");
+                        dos_put_u32((uint32_t)rep); dos_puts(" hits): ");
+                        dos_puts(to_send); dos_puts("\r\n");
+                    }
+                } else if (opt_dic_explicit) {
+                    dos_puts("Warning: could not open dictionary: ");
+                    dos_puts(dic_path); dos_puts("\r\n");
+                }
+            } else if (opt_verbose) {
+                dos_puts("Send: "); dos_puts(to_send); dos_puts("\r\n");
+            }
+            if (!dev_send_line(dname, to_send)) {
+                dos_puts("Error: could not write to device ["); dos_puts(dname); dos_puts("].\r\n");
+                return 1;
+            }
+        }
+        return 0;
+    }
+
     if (res) {
         _iocs_b_super(ssp);
-        dos_puts("koyorid.x is already resident (use -r to uninstall, -s for status).\r\n");
+        dos_puts("koyorid.x is already resident (use -r to uninstall, -s for status, or pass text to speak).\r\n");
         return 1;
     }
+
+    if (opt_male) { g_formant_pct = 80; g_pitch_pct = 55; }
+    if (opt_fmt >= 50 && opt_fmt <= 150) g_formant_pct = opt_fmt;
 
     /* Populate Human68k character device header */
     memset(&g_dev_blk, 0, sizeof(g_dev_blk));
@@ -1163,6 +1532,14 @@ __asm__(
     "clr.l (%a5)+\n\t"
     "bra.s 1b\n"
     "2:\n\t"
+    "lea 4096(%a6), %sp\n\t"
+    "lea 16(%a0), %a5\n\t"
+    "move.l %sp, %d0\n\t"
+    "sub.l %a5, %d0\n\t"
+    "move.l %d0, -(%sp)\n\t"
+    "move.l %a5, -(%sp)\n\t"
+    ".short 0xff4a\n\t"
+    "addq.l #8, %sp\n\t"
     "move.l %a2, -(%sp)\n\t"
     "move.l %a0, -(%sp)\n\t"
     "jsr koyorid_entry\n\t"
