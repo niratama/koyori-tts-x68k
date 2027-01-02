@@ -572,6 +572,71 @@ static void z_kar_tick_10ms(void) {
     }
 }
 
+/* Japanese kinsoku (line-break) helpers for Shift-JIS captions */
+static int z_kar_is_kinsoku_head(const uint8_t *p, int len) {
+    if (len == 1) {
+        uint8_t c = p[0];
+        if (c == '.' || c == ',' || c == '!' || c == '?' ||
+            c == ':' || c == ';' || c == ')' || c == ']' || c == '}')
+            return 1;
+        if (c == 0xA1 || c == 0xA3 || c == 0xA4 || c == 0xA5 ||
+            (c >= 0xA7 && c <= 0xB0) || c == 0xDE || c == 0xDF)
+            return 1;
+        return 0;
+    }
+    if (len == 2) {
+        uint8_t b0 = p[0], b1 = p[1];
+        if (b0 == 0x81) {
+            if ((b1 >= 0x41 && b1 <= 0x49) || /* 、。，．・：；？！ */
+                (b1 >= 0x52 && b1 <= 0x55) || /* ヽヾゝゞ */
+                b1 == 0x58 || b1 == 0x5B ||   /* 々ー */
+                b1 == 0x6A || b1 == 0x6C || b1 == 0x6E || b1 == 0x70 ||
+                b1 == 0x72 || b1 == 0x74 || b1 == 0x76 || b1 == 0x78 ||
+                b1 == 0x7A) /* ）〕］｝〉》」』】 */
+                return 1;
+        } else if (b0 == 0x82) {
+            if (b1 == 0x9F || b1 == 0xA1 || b1 == 0xA3 || b1 == 0xA5 ||
+                b1 == 0xA7 || b1 == 0xC1 || b1 == 0xE1 || b1 == 0xE3 ||
+                b1 == 0xE5 || b1 == 0xEC) /* ぁぃぅぇぉっゃゅょゎ */
+                return 1;
+        } else if (b0 == 0x83) {
+            if (b1 == 0x40 || b1 == 0x42 || b1 == 0x44 || b1 == 0x46 ||
+                b1 == 0x48 || b1 == 0x62 || b1 == 0x83 || b1 == 0x85 ||
+                b1 == 0x87 || b1 == 0x8E || b1 == 0x95 || b1 == 0x96) /* ァィゥェォッャュョヮヵヶ */
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static int z_kar_is_kinsoku_tail(const uint8_t *p, int len) {
+    if (len == 1) {
+        uint8_t c = p[0];
+        return (c == '(' || c == '[' || c == '{' || c == 0xA2);
+    }
+    if (len == 2 && p[0] == 0x81) {
+        uint8_t b1 = p[1];
+        return (b1 == 0x69 || b1 == 0x6B || b1 == 0x6D || b1 == 0x6F ||
+                b1 == 0x71 || b1 == 0x73 || b1 == 0x75 || b1 == 0x77 ||
+                b1 == 0x79); /* （〔［｛〈《「『【 */
+    }
+    return 0;
+}
+
+static int z_kar_is_break_after(const uint8_t *p, int len) {
+    if (len == 1) {
+        uint8_t c = p[0];
+        return (c == ' ' || c == ',' || c == '.' || c == '!' || c == '?' ||
+                c == 0xA1 || c == 0xA4);
+    }
+    if (len == 2 && p[0] == 0x81) {
+        uint8_t b1 = p[1];
+        return (b1 == 0x40 || b1 == 0x41 || b1 == 0x42 || b1 == 0x43 ||
+                b1 == 0x44 || b1 == 0x48 || b1 == 0x49); /* 　、。，．？！ */
+    }
+    return 0;
+}
+
 /* Prepare a Shift-JIS lyric buffer from a '> ...' line (converts UTF-8 kana -> SJIS) */
 static void z_kar_set_lyric(const char *s, int len, int upcoming_notes) {
     if (z_kar_active) {
@@ -631,16 +696,47 @@ static void z_kar_set_lyric(const char *s, int len, int upcoming_notes) {
             int r_lyric = g_kvid.is_256_mode ? 14 : 26;
             int max_cols = g_kvid.is_256_mode ? 32 : 64;
             if (z_kar_title_hide_at > 0) z_kar_clear_title_now();
-            /* Find clean Shift-JIS wrap point <= max_cols */
+            /* Find clean Shift-JIS wrap point <= max_cols with Japanese kinsoku */
             z_kar_wrap_off = out;
             if (out > max_cols) {
-                int ci;
-                for (ci = nc; ci >= 0; ci--) {
+                int max_ci = nc, ci, wrap_ci = 0;
+                for (ci = nc - 1; ci >= 1; ci--) {
                     if ((int)z_kar_char_off[ci] <= max_cols) {
-                        z_kar_wrap_off = (int)z_kar_char_off[ci];
+                        max_ci = ci;
                         break;
                     }
                 }
+                /* Prefer natural break after punctuation/space if both lines stay balanced */
+                for (ci = max_ci; ci >= 1; ci--) {
+                    int off1 = (int)z_kar_char_off[ci];
+                    if (off1 < max_cols / 3) break;
+                    if (out - off1 > max_cols) continue;
+                    int po = (int)z_kar_char_off[ci - 1];
+                    int pl = off1 - po;
+                    int nl = (int)z_kar_char_off[ci + 1] - off1;
+                    if (z_kar_is_break_after(z_kar_sjis + po, pl) &&
+                        !z_kar_is_kinsoku_head(z_kar_sjis + off1, nl) &&
+                        !z_kar_is_kinsoku_tail(z_kar_sjis + po, pl)) {
+                        wrap_ci = ci;
+                        break;
+                    }
+                }
+                if (wrap_ci == 0) {
+                    /* Push-out kinsoku: avoid forbidden head/tail characters at line break */
+                    wrap_ci = max_ci;
+                    while (wrap_ci > 1) {
+                        int off1 = (int)z_kar_char_off[wrap_ci];
+                        int nl = (int)z_kar_char_off[wrap_ci + 1] - off1;
+                        int po = (int)z_kar_char_off[wrap_ci - 1];
+                        int pl = off1 - po;
+                        int bad = z_kar_is_kinsoku_head(z_kar_sjis + off1, nl) ||
+                                  z_kar_is_kinsoku_tail(z_kar_sjis + po, pl);
+                        if (!bad) break;
+                        if (out - po > max_cols) break;
+                        wrap_ci--;
+                    }
+                }
+                z_kar_wrap_off = (int)z_kar_char_off[wrap_ci];
             }
             z_kar_pad1 = z_kar_calc_pad(z_kar_wrap_off);
             kvid_tbox_set(r_lyric, z_kar_pad1 - 1, z_kar_wrap_off + 2);
@@ -801,6 +897,7 @@ static int z_sing_peek_next_event(const char * const *lines, int cur_li, const c
                 while (*q && *q != '\n') q++;
                 continue;
             }
+            if (*q == '$') return 0; /* spoken dialogue = phrase break */
             char tok[64];
             int tl = 0;
             while (*q && *q != ' ' && *q != '\t' && *q != '\r' && *q != '\n' && tl < 63) {
@@ -809,11 +906,12 @@ static int z_sing_peek_next_event(const char * const *lines, int cur_li, const c
             tok[tl] = '\0';
             if (strcmp(tok, "bgm") == 0 || strcmp(tok, "video") == 0 ||
                 strcmp(tok, "delay") == 0 || strcmp(tok, "formant") == 0 ||
-                strcmp(tok, "breath") == 0) {
+                strcmp(tok, "pitch") == 0 || strcmp(tok, "breath") == 0) {
                 while (*q == ' ' || *q == '\t') q++;
                 while (*q && *q != ' ' && *q != '\t' && *q != '\r' && *q != '\n') q++;
                 continue;
             }
+            if (strcmp(tok, "at") == 0) return 0; /* absolute wait = phrase break */
             if (tok[0] == 'w' || tok[0] == 'W') {
                 if (tok[1] >= '0' && tok[1] <= '9') return 0; /* explicit wait = phrase break */
             }
@@ -849,6 +947,79 @@ static int z_sing_peek_next_event(const char * const *lines, int cur_li, const c
         }
     }
     return 0;
+}
+
+/* Spoken dialogue hook during singing: keeps KVID video & karaoke title timers running in 10ms ticks */
+static void z_sing_speech_tick_hook(uint32_t elapsed_cs) {
+    kvid_poll_sync(elapsed_cs);
+    z_kar_tick_10ms();
+}
+
+/* Speak a natural Japanese dialogue line via Koyori Zero FM decision tree inside a singing score ($ ...) */
+static void z_sing_speak_line(const char *raw_line, int raw_len) {
+    static char line_buf[256];
+    static char dic_sjis[512];
+    static char g2p_utf8[512];
+    int s = 0;
+    while (s < raw_len && (raw_line[s] == ' ' || raw_line[s] == '\t')) s++;
+    int n = raw_len - s;
+    if (n <= 0) return;
+    if (n > (int)sizeof(line_buf) - 1) n = (int)sizeof(line_buf) - 1;
+    memcpy(line_buf, raw_line + s, (size_t)n);
+    line_buf[n] = '\0';
+
+    /* Show spoken line in subtitle area (same backdrop as karaoke lyrics) */
+    z_kar_set_lyric(line_buf, n, 1);
+
+    const char *src = line_buf;
+    if (should_use_awa_g2p(src)) {
+        if (g_dic.loaded) {
+            dic_preprocess_sjis(src, dic_sjis, (int)sizeof(dic_sjis));
+            src = dic_sjis;
+        }
+        g2p_to_koyori_utf8(src, g2p_utf8, (int)sizeof(g2p_utf8), 1);
+        src = g2p_utf8;
+    }
+    if (!z_parse_text(src)) return;
+
+    int prev_fm_mode = z_fm_mode;
+    z_fm_mode = 1;
+    z_fm_sub = 0;
+    z_fm_v_acc = 0;
+    z_fm_n_peak = 0;
+    z_fm_vf_peak = 0;
+    z_pitch_q4 = 154 * 16;
+    z_previous = NULL;
+    z_opm_tick_hook = z_sing_speech_tick_hook;
+
+    uint8_t j, pending = 0, finished = 0;
+    for (j = 0; j < WINDOW; ++j) z_context[j] = Z_PAUSE;
+    for (j = WINDOW; j <= 2 * WINDOW; ++j) {
+        z_context[j] = z_next_phone(&finished);
+        if (!finished) pending++;
+    }
+    while (pending) {
+        z_speak_phone();
+        for (j = 0; j < 2 * WINDOW; ++j) z_context[j] = z_context[j + 1];
+        z_context[2 * WINDOW] = z_next_phone(&finished);
+        if (finished) pending--;
+    }
+
+    z_opm_tick_hook = NULL;
+    z_fm_mode = prev_fm_mode;
+    /* Mute voice channels cleanly after dialogue line */
+    z_opm_write(0x60 + 0x10 + 0, 127);
+    z_opm_write(0x60 + 0x18 + 0, 127);
+    z_opm_write(0x60 + 0x10 + 1, 127);
+    z_opm_write(0x60 + 0x18 + 1, 127);
+    z_opm_write(0x60 + 0x10 + 2, 127);
+    z_opm_write(0x60 + 0x18 + 2, 127);
+    z_opm_write(0x60 + 0x18 + 3, 127);
+    z_opm_write(0x60 + 0x10 + 4, 127);
+    z_opm_write(0x60 + 0x18 + 4, 127);
+    z_opm_write(0x60 + 0x10 + 5, 127);
+    z_opm_write(0x60 + 0x18 + 7, 127);
+    z_kar_advance();
 }
 
 /* Soft inhaled breath curve (12 ticks = 120 ms, YM2151 Ch 7 TL) */
@@ -985,6 +1156,20 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
             z_kar_print_info(ls, (int)(p - ls));
             continue;
         }
+        /* Spoken dialogue line via Koyori Zero FM decision tree: "$ <text>" */
+        if (*p == '$') {
+            if (pending_delay_cs > 0) {
+                int wt;
+                for (wt = 0; wt < pending_delay_cs; wt++) z_sing_tick_10ms(NULL, NULL, 0, 0, 0, 0);
+                pending_delay_cs = 0;
+            }
+            const char *ls = ++p;
+            while (*p && *p != '\r' && *p != '\n') p++;
+            z_sing_speak_line(ls, (int)(p - ls));
+            prev_leaf = NULL;
+            preroll_done = 0;
+            continue;
+        }
         /* Real-time karaoke lyric line: "> ..." */
         if (*p == '>') {
             if (pending_delay_cs > 0) {
@@ -1019,6 +1204,24 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
         if (strcmp(tok, "bass") == 0)   { if (ch6_on) z_sing_init_accomp(2); continue; }
         if (strcmp(tok, "bell") == 0)   { if (ch6_on) z_sing_init_accomp(3); continue; }
 
+        /* Absolute timestamp sync directive: at <cs> (waits until z_fm_frames >= target_cs) */
+        if (strcmp(tok, "at") == 0) {
+            while (*p == ' ' || *p == '\t') p++;
+            int target_cs = 0;
+            while (*p >= '0' && *p <= '9') { target_cs = target_cs * 10 + (*p - '0'); p++; }
+            if (pending_delay_cs > 0) {
+                int wt;
+                for (wt = 0; wt < pending_delay_cs; wt++) z_sing_tick_10ms(NULL, NULL, 0, 0, 0, 0);
+                pending_delay_cs = 0;
+            }
+            while (z_fm_frames < target_cs) {
+                z_sing_tick_10ms(NULL, NULL, 0, cur_pitch_q6, 0, 0);
+            }
+            prev_leaf = NULL;
+            preroll_done = 0;
+            continue;
+        }
+
         /* Exact 10ms-tick wait directive for BGM sync: w<cs> (e.g. w2800 = 28.00s) */
         if ((tok[0] == 'w' || tok[0] == 'W') && tok[1] >= '0' && tok[1] <= '9') {
             int wt = 0, i = 1;
@@ -1029,14 +1232,21 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
             continue;
         }
 
-        /* Voice gender / formant scaling directives: male / female / formant <pct> */
-        if (strcmp(tok, "male") == 0)   { z_fm_formant_pct = 80; continue; }
-        if (strcmp(tok, "female") == 0) { z_fm_formant_pct = 100; continue; }
+        /* Voice gender / formant / speech-pitch scaling directives: male / female / formant <pct> / pitch <pct> */
+        if (strcmp(tok, "male") == 0)   { z_fm_formant_pct = 80; z_fm_pitch_pct = 55; continue; }
+        if (strcmp(tok, "female") == 0) { z_fm_formant_pct = 100; z_fm_pitch_pct = 100; continue; }
         if (strcmp(tok, "formant") == 0) {
             while (*p == ' ' || *p == '\t') p++;
             int fp = 0;
             while (*p >= '0' && *p <= '9') { fp = fp * 10 + (*p - '0'); p++; }
             if (fp >= 50 && fp <= 150) z_fm_formant_pct = fp;
+            continue;
+        }
+        if (strcmp(tok, "pitch") == 0) {
+            while (*p == ' ' || *p == '\t') p++;
+            int pp = 0;
+            while (*p >= '0' && *p <= '9') { pp = pp * 10 + (*p - '0'); p++; }
+            if (pp >= 40 && pp <= 150) z_fm_pitch_pct = pp;
             continue;
         }
 

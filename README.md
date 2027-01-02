@@ -39,7 +39,7 @@
 
 ## X68000 (Human68k) での使い方
 
-ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.14.1.x`・`bin/koyorid_1.14.0.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT` ＋ サンプル曲 `songs/`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases)（`DIC_LARGE.DAT`・`DIC_MEGA.DAT` 含む）から入手できます。
+ビルド済みバイナリは `bin/`（最新版 `bin/koyori68k_1.15.0.x`・`bin/koyorid_1.14.0.x` ＋ 外部辞書 `bin/DIC.DAT`・`bin/DIC_FULL.DAT` ＋ サンプル曲 `songs/`）または [GitHub Releases](https://github.com/niratama/koyori-tts-x68k/releases)（`DIC_LARGE.DAT`・`DIC_MEGA.DAT` 含む）から入手できます。
 
 ```text
 C>koyori68k.x -help
@@ -165,12 +165,14 @@ C>koyorid.x -r                   (常駐解除・メモリ解放)
 | 記法 | 説明 |
 |---|---|
 | `# ...` / `; ...` | 行コメント（無視されます） |
-| `> ...` | **リアルタイム・カラオケ字幕行**（Human68k 画面で白→黄色へ歌に合わせて色ワイプ） |
+| `> ...` | **リアルタイム・カラオケ字幕行**（Human68k 画面で白→黄色へ歌に合わせて色ワイプ。`-video` 時は日本語禁則処理・句読点折り返し対応） |
 | `! ...` | **情報表示行**（水色で即時表示・ワイプなし。曲名・クレジット・`! (イントロ)`・`! (間奏)` 等。`-video` 時に空の `!` のみを書くと歌詞行と黒バックを消去） |
+| `$ <text>` | **スコア内セリフ発声行**（Koyori Zero FM 決定木＋`awa-g2p`/`-dicfile` で自然な話し声のセリフを挿入。ADPCM 伴奏・KVID 動画再生を維持したまま発声し、字幕も自動表示） |
 | `t<BPM>` | テンポ指定（`t40`〜`t240`、例：`t120`） |
 | `bgm <path>` | 同時再生する生 OKI ADPCM 伴奏ファイル（`-nobgm` で無効化可能） |
 | `video <path>` | 同時再生する KVID 動画ファイル（`tools/encode_kvid.py` で生成、`-novideo` で無効化可能） |
 | `delay <cs>` | `bgm` 再生開始から歌い出しまでの待機時間（10 ms 単位、例：`delay 232`＝2.32 秒） |
+| `at <cs>` | 絶対時刻同期ウェイト（曲頭からの経過時間が `cs`×10 ms に達するまで待機。セリフ混在や長尺曲でのドリフト防止に有効） |
 | `w<cs>` | 曲中での精密待機（10 ms 単位、例：`w50`＝0.50 秒） |
 | `epiano` / `koto` / `bass` / `bell` | Ch 6 単音伴奏の音色切替 |
 | `p` / `mp` / `mf` / `f` / `ff` | 歌声のダイナミクス（強弱。`f`/`ff`・高音域では倍音・F3/F4 を鋭く張りのある声へ、`p`/`mp` では柔らかなウィスパー寄りへ連動） |
@@ -179,6 +181,7 @@ C>koyorid.x -r                   (常駐解除・メモリ解放)
 | `tr+N` / `tr-N` | スコア内での半音移調（例：`tr+2`, `tr-1`, `tr0`） |
 | `male` / `female` | 声質切替（`male`＝フォルマント 80%＋胸声ブースト、`female`＝標準 100%） |
 | `formant <pct>` | スコア内でのフォルマント倍率指定（`50`〜`150`、例：`formant 80`, `formant 120`） |
+| `pitch <pct>` | スコア内 `$ <text>` セリフ発声時のピッチ倍率指定（`40`〜`150`、例：`pitch 50`＝低めの男性語り、`pitch 80`＝若め） |
 
 ---
 

@@ -20,6 +20,7 @@
 static int z_fm_mode = 0;
 static int z_fm_formant_pct = 100; /* 50..150: 80=male, 100=female(default), 120=child */
 static int z_fm_pitch_pct = 100;   /* 40..200: 55=male speech, 100=default */
+static void (*z_opm_tick_hook)(uint32_t elapsed_cs) = NULL;
 static uint8_t z_fm_sub = 0;
 static int z_fm_frames = 0;
 static int z_fm_v_acc = 0;
@@ -180,7 +181,7 @@ static void z_opm_step_2ms(const uint8_t *a, const uint8_t *b, uint8_t mix, uint
     int v_sum = (int)ga_v + (int)gb_v;
     int n_sum = (int)ga_n + (int)gb_n;
 
-    if (z_fm_frames == 0 && v_sum == 0 && n_sum == 0) return; /* skip leading silence */
+    if (z_fm_frames == 0 && !z_opm_tick_hook && v_sum == 0 && n_sum == 0) return; /* skip leading silence */
 
     z_fm_v_acc += v_sum;
 
@@ -322,6 +323,7 @@ static void z_opm_step_2ms(const uint8_t *a, const uint8_t *b, uint8_t mix, uint
         z_opm_write(0x60 + 0x18 + 7, 127);
     }
     z_fm_n_peak = 0;
+    if (z_opm_tick_hook) z_opm_tick_hook((uint32_t)z_fm_frames);
 }
 
 #endif /* ZERO_OPM_H */
