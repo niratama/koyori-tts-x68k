@@ -1436,6 +1436,11 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
                 c_ticks = (c_leaf[0] + 2) / 5; /* 2ms units -> 10ms ticks */
                 if (c_ticks < 4) c_ticks = 4;
                 if (c_ticks > 7) c_ticks = 7;
+                /* Fast-song consonant compression: keep vowels clear on rapid short notes (<=160ms) */
+                if (ticks <= 16) {
+                    int c_cap = (ticks >= 12) ? 3 : 2;
+                    if (c_ticks > c_cap) c_ticks = c_cap;
+                }
                 if (c_ticks > (ticks * 2) / 5) c_ticks = (ticks * 2) / 5;
             } else {
                 v_leaf = z_select_leaf(4, v_ph, 4);
@@ -1469,14 +1474,22 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
             gap_ticks = 2; /* 20 ms crisp sokuon/staccato gap without swallowing short notes */
             v_ticks -= gap_ticks;
         }
-        /* Only peek next note when current vowel is long enough to use preroll (>=14) or airy tail (>=22) */
+        /* Peek next note for consonant preroll (down to 90ms vowels in non-KVID fast songs) */
         const uint8_t *next_cl = NULL;
         int next_ct = 0, next_midi = 0, next_is_note = 1;
-        if (!staccato && v_ticks >= 14) {
+        int peek_min = g_kvid.active ? 14 : 9;
+        if (!staccato && v_ticks >= peek_min) {
             next_is_note = z_sing_peek_next_event(lines, li, p, transpose, &next_cl, &next_ct, &next_midi);
         }
-        int next_pre = (!staccato && next_is_note && next_cl && next_ct >= 4 && v_ticks >= 14) ? (next_ct - 2) : 0;
-        if (next_pre > 3) next_pre = 3;
+        int next_pre = 0;
+        if (!staccato && next_is_note && next_cl && v_ticks >= peek_min) {
+            if (v_ticks >= 14 && next_ct >= 4) {
+                next_pre = next_ct - 2;
+                if (next_pre > 3) next_pre = 3;
+            } else if (next_ct >= 2) {
+                next_pre = (next_ct >= 4) ? 2 : 1;
+            }
+        }
         int v_body = v_ticks - next_pre;
         int airy_tail = (breath_enabled && !staccato && next_pre == 0 &&
                          ((!next_is_note && v_body >= 22) || v_body >= 36)) ? 6 : 0;
