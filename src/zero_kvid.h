@@ -214,8 +214,8 @@ static int kvid_open(const char *path) {
     g_kvid.fp = fp;
     g_kvid.data_start_off = (uint32_t)(32 + n_pal * 2);
     g_kvid.cur_frame = 0;
-    /* Weighted pixel-cycle budget per 10ms tick (~3000 units = ~3.5-4.5ms on 10MHz 68000!) */
-    g_kvid.slice_bytes = 3000;
+    /* Weighted pixel-cycle budget per 10ms tick (~2500 units = ~3-3.5ms on 10MHz 68000!) */
+    g_kvid.slice_bytes = 2500;
 
 #ifdef __m68k__
     g_kvid.prev_crt_mode = _iocs_crtmod(-1);

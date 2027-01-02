@@ -1230,17 +1230,18 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
             }
         }
 
-        /* Peek next note for consonant preroll & phrase-tail airy release */
-        const uint8_t *next_cl = NULL;
-        int next_ct = 0, next_midi = 0;
-        int next_is_note = z_sing_peek_next_event(lines, li, p, transpose, &next_cl, &next_ct, &next_midi);
-
         /* 2. Sustained vowel body with portamento, vibrato, jitter, tail breath, and preroll */
         int v_ticks = ticks - c_rem;
         int gap_ticks = 0;
         if (staccato && v_ticks >= 8) {
             gap_ticks = 2; /* 20 ms crisp sokuon/staccato gap without swallowing short notes */
             v_ticks -= gap_ticks;
+        }
+        /* Only peek next note when current vowel is long enough to use preroll (>=14) or airy tail (>=22) */
+        const uint8_t *next_cl = NULL;
+        int next_ct = 0, next_midi = 0, next_is_note = 1;
+        if (!staccato && v_ticks >= 14) {
+            next_is_note = z_sing_peek_next_event(lines, li, p, transpose, &next_cl, &next_ct, &next_midi);
         }
         int next_pre = (!staccato && next_is_note && next_cl && next_ct >= 4 && v_ticks >= 14) ? (next_ct - 2) : 0;
         if (next_pre > 3) next_pre = 3;
@@ -1262,8 +1263,8 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
             } else {
                 if (!is_slur && t == 0) vib_phase = 0;
                 if (vib_depth > 0 && t >= 6) {
-                    /* Very subtle organic pitch micro-drift (~±2 cents) before vibrato enters */
-                    vib = Z_SING_VIB_SIN[(t >> 1) & 31] >> 6;
+                    /* Very subtle organic pitch micro-drift (~±2 cents) updated every 40ms */
+                    vib = Z_SING_VIB_SIN[(t >> 2) & 31] >> 6;
                 }
             }
 
