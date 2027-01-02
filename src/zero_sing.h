@@ -397,8 +397,15 @@ static int z_sing_parse_midi(const char *s, const char **end_out) {
     return (oct + 1) * 12 + semi;
 }
 
-/* Parse note length like "4", "2", "8", "4.", "2.", "1" -> exact 10ms ticks with zero-drift accumulator */
+/* Parse note length like "4", "8", "16", "32", "4.", or exact 10ms ticks "=12" (=120ms) */
 static int z_sing_parse_len_acc(const char *s, int bpm, int *rem_io) {
+    if (*s == '=') {
+        int cs = 0;
+        s++;
+        while (*s >= '0' && *s <= '9') { cs = cs * 10 + (*s - '0'); s++; }
+        if (cs < 1) cs = 1;
+        return cs;
+    }
     int denom = 0;
     while (*s >= '0' && *s <= '9') { denom = denom * 10 + (*s - '0'); s++; }
     if (denom <= 0) denom = 4;
@@ -408,7 +415,7 @@ static int z_sing_parse_len_acc(const char *s, int bpm, int *rem_io) {
     int num = q + *rem_io;
     int ticks = num / bpm;
     *rem_io = num % bpm;
-    if (ticks < 4) ticks = 4;
+    if (ticks < 2) ticks = 2;
     return ticks;
 }
 
@@ -1287,7 +1294,7 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
         if ((tok[0] == 't' || tok[0] == 'T') && tok[1] >= '0' && tok[1] <= '9') {
             int nb = 0, i = 1;
             while (tok[i] >= '0' && tok[i] <= '9') { nb = nb * 10 + (tok[i] - '0'); i++; }
-            if (nb >= 40 && nb <= 240) bpm = nb;
+            if (nb >= 40 && nb <= 480) bpm = nb;
             continue;
         }
 
@@ -1463,8 +1470,8 @@ static int synthesize_koyori_sing_x68k(const char *score_arg) {
         const uint8_t *vk = v_leaf + 3;
         int mid_k = KNOTS / 2;
         for (t = 0; t < v_body; t++) {
-            /* Smooth portamento glide (~30-40 ms) */
-            cur_pitch_q6 += (target_q6 - cur_pitch_q6) >> 2;
+            /* Smooth portamento glide (~30-40 ms, faster ~15-20 ms on rapid short notes) */
+            cur_pitch_q6 += (target_q6 - cur_pitch_q6) >> (ticks <= 10 ? 1 : 2);
             /* Gentle 5.5 Hz vibrato ramping in after 200 ms + subtle ±2-cent slow jitter */
             int vib = 0;
             if (vib_depth > 0 && t >= 20) {
