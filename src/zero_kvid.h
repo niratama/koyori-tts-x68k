@@ -53,6 +53,9 @@ typedef struct {
     uint16_t *dec_line;
     int      decoding;
     int      slice_bytes;
+    uint16_t read_need;
+    uint16_t read_got;
+    uint8_t  skip_next_tick;
     KvidLagEvent lags[KVID_MAX_LAGS];
     int      lag_count;
     int      lag_total;
@@ -348,36 +351,53 @@ static int kvid_decode_slice(int max_budget) {
 #endif
 }
 
-/* Begin reading the next KVID frame into buffer and arm cooperative decoder */
-static int kvid_begin_frame(void) {
-    if (!g_kvid.active || !g_kvid.fp || g_kvid.cur_frame >= g_kvid.n_frames) return 0;
-
+/* Begin reading the next KVID frame (chunked up to 4 KB per 10ms tick in cooperative mode) */
+static int kvid_read_chunk(int max_chunk) {
+    if (!g_kvid.active || !g_kvid.fp) return 0;
 #ifdef __m68k__
     int t0 = _iocs_ontime().sec;
 #endif
-    uint8_t fhdr[4];
-    if (fread(fhdr, 1, 4, g_kvid.fp) != 4) return 0;
-    uint16_t psz = kvid_be16(fhdr + 2);
-    if (psz > g_kvid.max_frame_bytes) return 0;
-    if (fread(g_kvid.fbuf, 1, psz, g_kvid.fp) != psz) return 0;
+    if (g_kvid.read_need == 0) {
+        if (g_kvid.cur_frame >= g_kvid.n_frames) return 0;
+        uint8_t fhdr[4];
+        if (fread(fhdr, 1, 4, g_kvid.fp) != 4) return 0;
+        uint16_t psz = kvid_be16(fhdr + 2);
+        if (psz > g_kvid.max_frame_bytes) return 0;
+        g_kvid.read_need = psz;
+        g_kvid.read_got = 0;
+    }
+    uint16_t rem = (uint16_t)(g_kvid.read_need - g_kvid.read_got);
+    uint16_t want = (max_chunk > 0 && rem > (uint16_t)max_chunk) ? (uint16_t)max_chunk : rem;
+    if (want > 0) {
+        if (fread(g_kvid.fbuf + g_kvid.read_got, 1, want, g_kvid.fp) != want) {
+            g_kvid.read_need = 0;
+            return 0;
+        }
+        g_kvid.read_got = (uint16_t)(g_kvid.read_got + want);
+    }
 #ifdef __m68k__
     int t1 = _iocs_ontime().sec;
     int dt_r = t1 - t0;
     if (dt_r < 0) dt_r += 8640000;
     g_kvid.read_cs_total += (uint32_t)dt_r;
 #endif
-    uint16_t *base = (uint16_t *)(0xC00000UL + ((uint32_t)g_kvid.draw_y << 10) + ((uint32_t)g_kvid.draw_x << 1));
-    g_kvid.dec_src = g_kvid.fbuf;
-    g_kvid.dec_p = base;
-    g_kvid.dec_line = base;
-    g_kvid.decoding = 1;
-    g_kvid.cur_frame++;
-    return 1;
+    if (g_kvid.read_got >= g_kvid.read_need) {
+        g_kvid.read_need = 0;
+        g_kvid.read_got = 0;
+        uint16_t *base = (uint16_t *)(0xC00000UL + ((uint32_t)g_kvid.draw_y << 10) + ((uint32_t)g_kvid.draw_x << 1));
+        g_kvid.dec_src = g_kvid.fbuf;
+        g_kvid.dec_p = base;
+        g_kvid.dec_line = base;
+        g_kvid.decoding = 1;
+        g_kvid.cur_frame++;
+        return 1;
+    }
+    return 1; /* still reading remaining chunks on next 10ms tick */
 }
 
 /* Read and draw one complete frame (used by standalone benchmark mode) */
 static int kvid_step_frame(void) {
-    if (!kvid_begin_frame()) return 0;
+    if (!kvid_read_chunk(0)) return 0;
 #ifdef __m68k__
     int t1 = _iocs_ontime().sec;
 #endif
@@ -392,9 +412,13 @@ static int kvid_step_frame(void) {
     return 1;
 }
 
-/* Called from 10ms singing tick: separate fread tick and <=512B decode slices so audio NEVER stutters! */
+/* Called from 10ms singing tick: chunked <=4KB fread ticks and <=2500-unit decode slices */
 static void kvid_poll_sync(uint32_t elapsed_cs) {
     if (!g_kvid.active) return;
+    if (g_kvid.skip_next_tick) {
+        g_kvid.skip_next_tick = 0;
+        return;
+    }
     if (g_kvid.decoding) {
 #ifdef __m68k__
         int t1 = _iocs_ontime().sec;
@@ -408,12 +432,16 @@ static void kvid_poll_sync(uint32_t elapsed_cs) {
 #endif
         return;
     }
+    if (g_kvid.read_need > 0) {
+        kvid_read_chunk(4096);
+        return;
+    }
     if (g_kvid.cur_frame >= g_kvid.n_frames) return;
     /* target frame = elapsed_cs * fps_q8 / 25600 (32-bit safe up to >1 hour @ 30fps) */
     uint32_t target = (elapsed_cs * (uint32_t)g_kvid.fps_q8) / 25600UL;
     if (target >= g_kvid.cur_frame) {
-        /* Read frame only on this tick; decoding starts on the next 10ms tick */
-        kvid_begin_frame();
+        /* Read first <=4KB chunk on this tick; remaining chunks & decode run on subsequent ticks */
+        kvid_read_chunk(4096);
     }
 }
 

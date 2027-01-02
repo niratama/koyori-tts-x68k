@@ -654,6 +654,7 @@ static void z_kar_set_lyric(const char *s, int len, int upcoming_notes) {
                 z_kar_pad2 = 0;
                 kvid_tbox_clear_row(r_lyric + 1);
             }
+            g_kvid.skip_next_tick = 1;
         } else {
             printf("  >> \x1b[33m%s\x1b[0m", (const char *)z_kar_sjis);
             fflush(stdout);
